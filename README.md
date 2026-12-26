@@ -169,7 +169,7 @@ The recommended setup matches the included config files: **FastAPI backend on Re
 3. Note: raw SRTM/VIIRS rasters are gitignored, so hosted instances run cleanly without them (using fallback city bounds/proxies) unless attached via a persistent disk.
 
 ### Frontend (Vercel)
-1. Update the rewrite destination in `frontend/vercel.json` from `https://x-pand-api.onrender.com/:path*` to **your own Render backend URL**.
+1. `frontend/vercel.json` proxies `/api/*` to `https://xpand-f1m0.onrender.com/:path*` (replace if you deploy your own backend).
 2. Import the repo in [Vercel](https://vercel.com), set **Root Directory** to `frontend`, Framework **Vite**, Build Command `npm run build`, Output Directory `dist`, and deploy.
 
 ### Alternative — Single Docker Container

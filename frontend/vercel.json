@@ -2,7 +2,7 @@
   "rewrites": [
     {
       "source": "/api/:path*",
-      "destination": "https://x-pand-api.onrender.com/:path*"
+      "destination": "https://xpand-f1m0.onrender.com/:path*"
     },
     {
       "source": "/(.*)",
