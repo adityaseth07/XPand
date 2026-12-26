@@ -37,8 +37,10 @@ data/raw/worldpop/*.tif
 # One-off local patch scripts
 scripts/patch_*.py
 
-# Local personal study / interview guide PDF (keep local, do not push)
+# Local personal study / interview guide PDF & planning notes (keep local, do not push)
 X-Pand_IE_Study_and_Interview_Guide.pdf
+TRANSFORMATION_PLAN.md
+DATA_CHECKLIST.md
 
 # Models (Keep small models, ignore large ones if any)
 # models/*.joblib

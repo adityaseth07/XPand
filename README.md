@@ -255,8 +255,6 @@ XPand/
 ├── data/processed/              # Delhi processed GeoJSON/PKL + geo enrichment summary
 ├── models/                      # Persisted LightGBM, GWR, weights & SHAP artifacts
 ├── DATA_QUALITY.md              # Auto-generated city & feature provenance audit
-├── DATA_CHECKLIST.md            # External dataset sources & setup checklist
-├── TRANSFORMATION_PLAN.md       # Multi-vertical architecture design notes
 ├── render.yaml                  # Render backend deployment blueprint
 └── Dockerfile                   # Multi-stage backend + frontend container build
 ```
