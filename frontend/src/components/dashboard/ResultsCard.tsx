@@ -6,33 +6,95 @@ import MetricChips from './MetricChips'
 import TopLocations from './TopLocations'
 import OptimizerPanel from './OptimizerPanel'
 
-/** The only place optimizer results are shown (previously duplicated between the old Sidebar and this panel). */
+function formatLakhsShort(v: number): string {
+  const sign = v < 0 ? '-' : ''
+  const abs = Math.abs(v)
+  if (abs >= 10_000_000) return `${sign}₹${(abs / 10_000_000).toFixed(2)}Cr`
+  if (abs >= 100_000) return `${sign}₹${(abs / 100_000).toFixed(1)}L`
+  return `${sign}₹${Math.round(abs).toLocaleString('en-IN')}`
+}
+
+/** Summary strip tailored to each vertical's true optimization objective. */
 function OptimizeSummary() {
-  const { optimizeResult } = useApp()
+  const { optimizeResult, businessType } = useApp()
   if (!optimizeResult) return null
 
+  const isKitchen = businessType === 'cloud_kitchen' && optimizeResult.total_monthly_profit != null
+  const isWarehouse = businessType === 'warehouse' && optimizeResult.total_monthly_cost != null
+
+  if (isWarehouse) {
+    const covPct = (optimizeResult.coverage_pct ?? 0) * 100
+    const covMet = !!optimizeResult.coverage_constraint_met
+    const capMet = optimizeResult.capacity_constraint_met !== false
+    return (
+      <div className="px-4 pt-3 grid grid-cols-3 gap-2.5 text-center">
+        <div className="rounded-lg px-2 py-2.5" style={{ background: 'rgb(var(--surface-raised) / 0.4)' }}>
+          <div className="text-sm font-heading font-semibold text-accent tabular-nums whitespace-nowrap">
+            {formatLakhsShort(optimizeResult.total_monthly_cost!)}
+          </div>
+          <div className="text-[9px] text-text-muted uppercase tracking-wider mt-0.5 leading-tight">Cost/mo</div>
+        </div>
+        <div className="rounded-lg px-2 py-2.5" style={{ background: 'rgb(var(--surface-raised) / 0.4)' }}>
+          <div className="text-sm font-heading font-semibold text-text-primary tabular-nums whitespace-nowrap">
+            {covPct.toFixed(0)}%
+          </div>
+          <div className="text-[9px] text-text-muted uppercase tracking-wider mt-0.5 leading-tight">Coverage</div>
+        </div>
+        <div className="rounded-lg px-2 py-2.5" style={{ background: 'rgb(var(--surface-raised) / 0.4)' }}>
+          <div className="flex items-center justify-center gap-1 text-sm font-heading font-semibold text-text-primary tabular-nums whitespace-nowrap">
+            <Clock className="w-3 h-3 flex-shrink-0" aria-hidden="true" />
+            {optimizeResult.processing_time_seconds.toFixed(1)}s
+          </div>
+          <div className="text-[9px] text-text-muted uppercase tracking-wider mt-0.5 leading-tight">Time</div>
+        </div>
+        <div className="col-span-3 flex items-center justify-between text-[10px] text-text-muted pt-1 gap-2">
+          {covMet ? (
+            <span className="flex items-center gap-1 text-accent">
+              <CheckCircle2 className="w-3 h-3" aria-hidden="true" /> SLA met
+            </span>
+          ) : (
+            <span className="flex items-center gap-1" style={{ color: 'rgb(var(--profit-mid))' }}>
+              <XCircle className="w-3 h-3" aria-hidden="true" /> Below target SLA
+            </span>
+          )}
+          <span className="tabular-nums">
+            {optimizeResult.avg_cost_per_delivery != null ? `₹${optimizeResult.avg_cost_per_delivery}/del · ` : ''}
+            {capMet ? 'Cap. OK' : 'Cap. exceeded'}
+          </span>
+        </div>
+      </div>
+    )
+  }
+
   return (
-    <div className="px-4 pt-3 grid grid-cols-3 gap-2 text-center">
-      <div className="rounded-lg py-2" style={{ background: 'rgb(var(--surface-raised) / 0.4)' }}>
-        <div className="text-base font-heading font-semibold text-accent tabular-nums">{optimizeResult.hub_details.length}</div>
-        <div className="text-[10px] text-text-muted uppercase">Hubs</div>
+    <div className="px-4 pt-3 grid grid-cols-3 gap-2.5 text-center">
+      <div className="rounded-lg px-2 py-2.5" style={{ background: 'rgb(var(--surface-raised) / 0.4)' }}>
+        <div className="text-sm font-heading font-semibold text-accent tabular-nums whitespace-nowrap">{optimizeResult.hub_details.length}</div>
+        <div className="text-[9px] text-text-muted uppercase tracking-wider mt-0.5 leading-tight">{isKitchen ? 'Kitchens' : 'Hubs'}</div>
       </div>
-      <div className="rounded-lg py-2" style={{ background: 'rgb(var(--surface-raised) / 0.4)' }}>
-        <div className="text-base font-heading font-semibold text-text-primary tabular-nums">{optimizeResult.total_score.toFixed(2)}</div>
-        <div className="text-[10px] text-text-muted uppercase">Score</div>
+      <div className="rounded-lg px-2 py-2.5" style={{ background: 'rgb(var(--surface-raised) / 0.4)' }}>
+        <div className="text-sm font-heading font-semibold text-text-primary tabular-nums whitespace-nowrap">
+          {isKitchen ? formatLakhsShort(optimizeResult.total_monthly_profit!) : optimizeResult.total_score.toFixed(2)}
+        </div>
+        <div className="text-[9px] text-text-muted uppercase tracking-wider mt-0.5 leading-tight">{isKitchen ? 'Profit/mo' : 'Score'}</div>
       </div>
-      <div className="rounded-lg py-2" style={{ background: 'rgb(var(--surface-raised) / 0.4)' }}>
-        <div className="flex items-center justify-center gap-1 text-base font-heading font-semibold text-text-primary tabular-nums">
-          <Clock className="w-3 h-3" aria-hidden="true" />
+      <div className="rounded-lg px-2 py-2.5" style={{ background: 'rgb(var(--surface-raised) / 0.4)' }}>
+        <div className="flex items-center justify-center gap-1 text-sm font-heading font-semibold text-text-primary tabular-nums whitespace-nowrap">
+          <Clock className="w-3 h-3 flex-shrink-0" aria-hidden="true" />
           {optimizeResult.processing_time_seconds.toFixed(1)}s
         </div>
-        <div className="text-[10px] text-text-muted uppercase">Time</div>
+        <div className="text-[9px] text-text-muted uppercase tracking-wider mt-0.5 leading-tight">Time</div>
       </div>
       <div className="col-span-3 flex items-center justify-between text-[11px] text-text-muted pt-1">
         {optimizeResult.separation_constraint_met ? (
-          <span className="flex items-center gap-1 text-accent"><CheckCircle2 className="w-3 h-3" aria-hidden="true" /> Separation met</span>
+          <span className="flex items-center gap-1 text-accent">
+            <CheckCircle2 className="w-3 h-3" aria-hidden="true" />
+            {isKitchen ? 'Overlap limit met' : 'Separation met'}
+          </span>
         ) : (
-          <span className="flex items-center gap-1" style={{ color: 'rgb(var(--profit-low))' }}><XCircle className="w-3 h-3" aria-hidden="true" /> Separation violated</span>
+          <span className="flex items-center gap-1" style={{ color: 'rgb(var(--profit-low))' }}>
+            <XCircle className="w-3 h-3" aria-hidden="true" /> Separation violated
+          </span>
         )}
         <span>Eligible {optimizeResult.eligible_cells} / {optimizeResult.total_cells}</span>
       </div>
@@ -40,9 +102,10 @@ function OptimizeSummary() {
   )
 }
 
-/** Chips + optimizer summary + tabbed lists, shared between the desktop floating card and the mobile bottom sheet. */
 export function ResultsContent() {
-  const { optimizeResult } = useApp()
+  const { optimizeResult, businessType } = useApp()
+  const isKitchen = businessType === 'cloud_kitchen'
+  const isWarehouse = businessType === 'warehouse'
 
   return (
     <>
@@ -54,7 +117,8 @@ export function ResultsContent() {
         <TabsList>
           <TabsTrigger value="top">Top locations</TabsTrigger>
           <TabsTrigger value="hubs">
-            Optimized hubs{optimizeResult ? ` (${optimizeResult.hub_details.length})` : ''}
+            {isWarehouse ? 'Warehouses' : isKitchen ? 'Kitchens' : 'Optimized hubs'}
+            {optimizeResult ? ` (${optimizeResult.hub_details.length})` : ''}
           </TabsTrigger>
         </TabsList>
         <TabsContent value="top" className="flex-1 overflow-y-auto">

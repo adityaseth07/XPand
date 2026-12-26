@@ -1,0 +1,56 @@
+{
+  "srtm_city_stats": {
+    "delhi": {
+      "city": "Delhi NCR",
+      "sample_count": 625,
+      "elev_min_m": 190.0,
+      "elev_p05_m": 205.0,
+      "elev_median_m": 216.0,
+      "elev_p95_m": 261.0,
+      "elev_max_m": 299.0
+    },
+    "mumbai": {
+      "city": "Mumbai",
+      "sample_count": 625,
+      "elev_min_m": -11.0,
+      "elev_p05_m": -6.0,
+      "elev_median_m": 3.0,
+      "elev_p95_m": 133.0,
+      "elev_max_m": 384.0
+    },
+    "bangalore": {
+      "city": "Bangalore",
+      "sample_count": 625,
+      "elev_min_m": 754.0,
+      "elev_p05_m": 812.0,
+      "elev_median_m": 893.0,
+      "elev_p95_m": 927.0,
+      "elev_max_m": 952.0
+    }
+  },
+  "viirs": {
+    "status": "clipped",
+    "path": "C:\\Users\\adity\\Documents\\XPand\\data\\raw\\viirs\\viirs_india_2024.tif",
+    "size_mb": 35.6,
+    "city_stats": {
+      "delhi": {
+        "mean_radiance": 25.274,
+        "median_radiance": 20.13,
+        "p90_radiance": 53.155,
+        "max_radiance": 220.692
+      },
+      "mumbai": {
+        "mean_radiance": 21.073,
+        "median_radiance": 10.928,
+        "p90_radiance": 53.989,
+        "max_radiance": 158.754
+      },
+      "bangalore": {
+        "mean_radiance": 35.735,
+        "median_radiance": 36.555,
+        "p90_radiance": 63.568,
+        "max_radiance": 121.197
+      }
+    }
+  }
+}

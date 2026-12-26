@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from 'react'
-import { MapContainer, TileLayer, useMap, CircleMarker, Popup } from 'react-leaflet'
+import { MapContainer, TileLayer, useMap, CircleMarker, Circle, Polyline, Popup } from 'react-leaflet'
 import L from 'leaflet'
 import type { Map as LeafletMap } from 'leaflet'
 import { useApp } from '@/hooks/useApp'
@@ -13,9 +13,6 @@ function FlyToCity({ lat, lon, zoom }: { lat: number; lon: number; zoom: number 
   const map = useMap()
   useEffect(() => {
     map.flyTo([lat, lon], zoom, { duration: 1.5 })
-    // Only lat/lon/zoom (primitives) are in the dep array — passing a
-    // freshly-built [lat, lon] array here instead would re-trigger the
-    // fly-to on every render.
   }, [lat, lon, zoom, map])
   return null
 }
@@ -34,16 +31,17 @@ function FlyToPoint() {
 const HALF_SIZE_LAT = 0.00225
 const HALF_SIZE_LON = 0.0025
 
-/**
- * Draws the prediction grid with plain Leaflet layers on a shared canvas
- * renderer instead of one react-leaflet <Polygon>/<Tooltip> per cell.
- * Delhi NCR alone is ~3,300 cells — mounting that many React component
- * instances (each with its own hooks and event handlers) is what made
- * panning janky; a canvas renderer draws them as pixels on one <canvas>.
- */
+function formatPopupProfit(value: number): string {
+  const sign = value < 0 ? '-' : ''
+  const abs = Math.abs(value)
+  if (abs >= 100_000) return `${sign}₹${(abs / 100_000).toFixed(1)}L/mo`
+  return `${sign}₹${Math.round(abs).toLocaleString('en-IN')}/mo`
+}
+
 function GridLayer() {
   const map = useMap()
-  const { predictions, setSelectedCellId, selectedCellId } = useApp()
+  const { predictions, setSelectedCellId, selectedCellId, optimizeResult, businessType } = useApp()
+  const dimMonitorForOverlays = (businessType === 'cloud_kitchen' || businessType === 'warehouse') && !!optimizeResult
   const renderer = useMemo(() => L.canvas({ padding: 0.5 }), [])
   const groupRef = useRef<L.LayerGroup | null>(null)
   const rectsRef = useRef<Map<string, L.Rectangle>>(new Map())
@@ -75,13 +73,13 @@ function GridLayer() {
         renderer,
         color,
         fillColor: color,
-        fillOpacity: profitFillOpacity(p.p_profit),
+        fillOpacity: profitFillOpacity(p.p_profit, dimMonitorForOverlays),
         weight: 0,
       })
       rect.bindTooltip(
         `<div style="font-family:'Space Grotesk',monospace;font-size:12px">
           <strong>${p.grid_id}</strong><br/>
-          P(profit): ${formatPercent(p.p_profit)}<br/>
+          Score: ${formatPercent(p.p_profit)}<br/>
           Status: <span style="color:${
             p.recommendation === 'open' ? theme.profitHigh : p.recommendation === 'monitor' ? theme.profitMid : theme.profitLow
           }">${p.recommendation.toUpperCase()}</span>
@@ -92,12 +90,9 @@ function GridLayer() {
       rect.addTo(group)
       rectsRef.current.set(p.grid_id, rect)
     }
-    // predictions is the only thing that should rebuild the whole layer;
-    // selection is handled by the effect below without a rebuild.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [predictions, renderer, map])
+  }, [predictions, renderer, map, dimMonitorForOverlays])
 
-  // Restyle only the previously- and newly-selected cell, not the whole grid.
   useEffect(() => {
     const rects = rectsRef.current
     const prevId = selectedIdRef.current
@@ -106,7 +101,7 @@ function GridLayer() {
       const prevPred = predictions.find(p => p.grid_id === prevId)
       if (prevRect && prevPred) {
         const color = profitColorHex(prevPred.p_profit)
-        prevRect.setStyle({ color, fillColor: color, fillOpacity: profitFillOpacity(prevPred.p_profit), weight: 0 })
+        prevRect.setStyle({ color, fillColor: color, fillOpacity: profitFillOpacity(prevPred.p_profit, dimMonitorForOverlays), weight: 0 })
       }
     }
     if (selectedCellId) {
@@ -119,45 +114,106 @@ function GridLayer() {
       }
     }
     selectedIdRef.current = selectedCellId
-  }, [selectedCellId, predictions])
+  }, [selectedCellId, predictions, dimMonitorForOverlays])
 
   return null
 }
 
 function HubMarkers() {
-  const { optimizeResult } = useApp()
+  const { optimizeResult, businessType } = useApp()
   if (!optimizeResult) return null
+
+  const isKitchen = businessType === 'cloud_kitchen'
+  const isWarehouse = businessType === 'warehouse'
+  const markerColor = isKitchen ? '#fb923c' : theme.accent
 
   return (
     <>
-      {optimizeResult.hub_details.map(hub => (
-        <CircleMarker
-          key={hub.grid_id}
-          center={[hub.lat, hub.lon]}
-          radius={12}
+      {/* Unique demand-allocation arcs produced by the Warehouse FLP solver */}
+      {isWarehouse && optimizeResult.allocation_arcs?.map(arc => (
+        <Polyline
+          key={`${arc.warehouse_id}-${arc.demand_cluster_id}`}
+          positions={[
+            [arc.warehouse_lat, arc.warehouse_lon],
+            [arc.demand_lat, arc.demand_lon],
+          ]}
           pathOptions={{
-            color: theme.accent,
-            fillColor: theme.accent,
-            fillOpacity: 0.3,
-            weight: 3,
+            color: arc.within_sla ? theme.accent : theme.profitMid,
+            weight: 1.4,
+            opacity: 0.55,
+            dashArray: '4 4',
           }}
-        >
-          <Popup>
-            <div className="text-xs" style={{ color: theme.text }}>
-              <strong style={{ color: theme.accent }}>Optimal hub</strong><br />
-              Grid: {hub.grid_id}<br />
-              P(profit): {formatPercent(hub.p_profit)}<br />
-              Status: {hub.recommendation.toUpperCase()}
-            </div>
-          </Popup>
-        </CircleMarker>
+        />
+      ))}
+
+      {optimizeResult.hub_details.map(hub => (
+        <div key={hub.grid_id}>
+          {isKitchen && hub.delivery_radius_km != null && (
+            <Circle
+              center={[hub.lat, hub.lon]}
+              radius={hub.delivery_radius_km * 1000}
+              pathOptions={{
+                color: '#fb923c',
+                fillColor: '#fb923c',
+                fillOpacity: 0.08,
+                weight: 1.5,
+                dashArray: '6 4',
+              }}
+            />
+          )}
+          <CircleMarker
+            center={[hub.lat, hub.lon]}
+            radius={isWarehouse ? 13 : 12}
+            pathOptions={{
+              color: markerColor,
+              fillColor: markerColor,
+              fillOpacity: 0.32,
+              weight: 3,
+            }}
+          >
+            <Popup>
+              <div className="text-xs" style={{ color: theme.text }}>
+                <strong style={{ color: markerColor }}>
+                  {isWarehouse ? 'Optimal warehouse' : isKitchen ? 'Optimal cloud kitchen' : 'Optimal hub'}
+                </strong><br />
+                Grid: {hub.grid_id}<br />
+                {isWarehouse ? (
+                  <>
+                    {hub.total_monthly_cost != null && (
+                      <>Total cost: {formatPopupProfit(hub.total_monthly_cost)}<br /></>
+                    )}
+                    {hub.cost_per_delivery != null && (
+                      <>Cost/delivery: ₹{hub.cost_per_delivery}<br /></>
+                    )}
+                    {hub.assigned_clusters != null && (
+                      <>Assigned zones: {hub.assigned_clusters} ({hub.utilization_pct?.toFixed(0)}% cap)<br /></>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    Score: {formatPercent(hub.p_profit)}<br />
+                    {isKitchen && hub.monthly_operating_profit != null && (
+                      <>
+                        Est. profit: {formatPopupProfit(hub.monthly_operating_profit)}<br />
+                        Radius: {hub.delivery_radius_km} km<br />
+                      </>
+                    )}
+                  </>
+                )}
+                Status: {hub.recommendation.toUpperCase()}
+              </div>
+            </Popup>
+          </CircleMarker>
+        </div>
       ))}
     </>
   )
 }
 
 export function MapLegend() {
-  const { optimizeResult } = useApp()
+  const { optimizeResult, businessType } = useApp()
+  const isKitchen = businessType === 'cloud_kitchen'
+  const isWarehouse = businessType === 'warehouse'
 
   return (
     <div className="pointer-events-auto panel flex items-center gap-4 px-4 py-2.5 rounded-full">
@@ -175,15 +231,22 @@ export function MapLegend() {
       </div>
       {optimizeResult && (
         <div className="flex items-center gap-1.5">
-          <div className="w-2.5 h-2.5 rounded-full" style={{ background: theme.accent, border: `2px solid ${theme.accent}` }} />
-          <span className="text-[11px] text-text-secondary">Selected hub</span>
+          <div
+            className="w-2.5 h-2.5 rounded-full"
+            style={{
+              background: isKitchen ? '#fb923c' : theme.accent,
+              border: `2px solid ${isKitchen ? '#fb923c' : theme.accent}`,
+            }}
+          />
+          <span className="text-[11px] text-text-secondary">
+            {isWarehouse ? 'Warehouse & demand arcs' : isKitchen ? 'Selected kitchen & zone' : 'Selected hub'}
+          </span>
         </div>
       )}
     </div>
   )
 }
 
-/** Full-bleed map — panels float over it (see DashboardPage), it is never resized by them. */
 export default function CityMap() {
   const { cities, selectedCity, predictions, predictionsLoading, predictionsError } = useApp()
   const mapRef = useRef<LeafletMap | null>(null)

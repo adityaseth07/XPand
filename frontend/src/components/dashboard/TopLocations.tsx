@@ -7,12 +7,11 @@ import EmptyState from '@/components/ui/EmptyState'
 import ErrorBanner from '@/components/ui/ErrorBanner'
 
 /**
- * List only — the GET /top fetch now lives in DashboardPage so that
- * Radix Tabs (which unmounts hidden tab content by default) doesn't
- * wipe this component's own effect every time the tab is hidden.
+ * List only — the GET /top fetch lives in DashboardPage so that
+ * Radix Tabs doesn't wipe this component's effect on tab switch.
  */
 export default function TopLocations() {
-  const { topLocations, topLoading, topError, loadTopLocations, selectedCity } = useApp()
+  const { topLocations, topLoading, topError, loadTopLocations, selectedCity, predictionsError } = useApp()
   const { focusCell } = useMapFocus()
 
   if (topLoading && topLocations.length === 0) {
@@ -20,15 +19,42 @@ export default function TopLocations() {
   }
 
   if (topError) {
-    return <div className="p-4"><ErrorBanner message={topError} onRetry={() => loadTopLocations(selectedCity, 8)} /></div>
+    return (
+      <div className="p-4">
+        <ErrorBanner
+          message={topError}
+          hint="Confirm the FastAPI backend is reachable on port 8000 (or check server logs if it returned HTTP 500)."
+          onRetry={() => loadTopLocations(selectedCity, 8)}
+        />
+      </div>
+    )
   }
 
   if (topLocations.length === 0) {
+    if (predictionsError) {
+      return (
+        <EmptyState
+          icon={Trophy}
+          title="Backend unavailable"
+          hint="Resolve the API error banner above, then retry to load ranked locations."
+        />
+      )
+    }
     return <EmptyState icon={Trophy} title="No locations yet" hint="Load a city to see its top-scoring cells." />
   }
 
+  const hasTiedCeiling = topLocations.some(loc => loc.is_saturated_tie)
+
   return (
     <div className="space-y-1 p-2">
+      {hasTiedCeiling && (
+        <div
+          className="mx-1 mb-1.5 rounded-lg px-2.5 py-1.5 text-[10px] leading-snug text-text-muted"
+          style={{ background: 'rgb(var(--surface-raised) / 0.4)', border: '1px solid rgb(var(--line) / 0.06)' }}
+        >
+          Multiple cells hit the model’s 99.5% calibration ceiling; ties are ordered by secondary demand features.
+        </div>
+      )}
       {topLocations.map((loc) => (
         <button
           key={loc.grid_id}
@@ -53,9 +79,19 @@ export default function TopLocations() {
             </div>
           </div>
           <div className="flex items-center gap-2 flex-shrink-0">
-            <span className="text-sm font-bold font-heading tabular-nums" style={{ color: getProfitColorHex(loc.p_profit) }}>
-              {formatPercent(loc.p_profit)}
-            </span>
+            <div className="text-right">
+              <span className="text-sm font-bold font-heading tabular-nums block leading-tight" style={{ color: getProfitColorHex(loc.p_profit) }}>
+                {formatPercent(loc.p_profit)}
+              </span>
+              {loc.is_saturated_tie && (
+                <span
+                  className="mt-0.5 inline-block px-1.5 py-0.5 rounded text-[8px] font-heading uppercase tracking-wider text-text-muted"
+                  style={{ background: 'rgb(var(--surface-raised) / 0.65)', border: '1px solid rgb(var(--line) / 0.08)' }}
+                >
+                  tied
+                </span>
+              )}
+            </div>
             <ChevronRight className="w-3.5 h-3.5 text-text-muted opacity-0 group-hover:opacity-100 transition-opacity" aria-hidden="true" />
           </div>
         </button>

@@ -16,9 +16,11 @@ export default function Slider({ id, label, value, onChange, min, max, step, for
   const display = formatValue ? formatValue(value) : String(value)
   return (
     <div className="mb-4 last:mb-0">
-      <div className="flex justify-between items-center mb-2">
-        <label htmlFor={id} className="text-xs text-text-secondary">{label}</label>
-        <span className="text-xs font-heading font-semibold text-accent tabular-nums">{display}</span>
+      <div className="flex justify-between items-center gap-3 mb-2 min-w-0">
+        <label htmlFor={id} className="text-xs text-text-secondary truncate min-w-0">{label}</label>
+        <span className="text-xs font-heading font-semibold text-accent tabular-nums whitespace-nowrap flex-shrink-0 text-right min-w-[3.5rem]">
+          {display}
+        </span>
       </div>
       <RadixSlider.Root
         id={id}

@@ -4,9 +4,14 @@ api/model_loader.py
 One-time loader for all ML artefacts.  Called once during FastAPI
 lifespan startup -- never per request.
 
-Now supports multi-city grids: Delhi loads from real data, other cities
-are generated on-the-fly with synthetic features scored by the same
-LightGBM model.
+Supports multi-city grids: Delhi loads from real data, other cities
+are generated on-the-fly with features scored by the same LightGBM model.
+
+Python 3.14 / numba safety:
+  `shap_explainer.pkl` is loaded with a safe local-dev fallback so a missing
+  or incompatible `numba`/`shap` installation does NOT crash API startup.
+  SHAP values are NEVER fabricated — `shap_available=False` is exposed via
+  GET /status and /predict returns `shap_drivers: []`.
 """
 
 import os
@@ -30,6 +35,8 @@ from src.city_grids import (
 lgbm_model = None
 gwr_results = None
 shap_explainer = None
+shap_available = False
+shap_status_reason = "not_loaded"
 weights_matrix = None
 
 # Delhi-specific (real data)
@@ -77,10 +84,11 @@ def load_all_models():
     Load every persisted artefact into module-level globals so that
     endpoint handlers can access them without disk I/O.
 
-    Also generates grids + features for non-Delhi cities so they can
-    be scored by the same LightGBM model.
+    If `shap_explainer.pkl` cannot load (e.g. missing `numba` or Python 3.14
+    incompatibility), logs a clear warning and sets `shap_available = False`
+    so the API continues serving predictions without fabricating SHAP values.
     """
-    global lgbm_model, gwr_results, shap_explainer, weights_matrix
+    global lgbm_model, gwr_results, shap_explainer, shap_available, shap_status_reason, weights_matrix
     global grid_gdf, features_df, thompson_sampler
     global city_data
 
@@ -100,9 +108,11 @@ def load_all_models():
             "features_pkl": os.path.join(data_dir, "features.pkl"),
         }
 
-        # ── Verify all files exist before loading ────────────────────
+        # ── Verify required core artefacts exist before loading ──────
+        optional_artefacts = {"shap_explainer"}
         missing = [
-            name for name, path in artefacts.items() if not os.path.isfile(path)
+            name for name, path in artefacts.items()
+            if name not in optional_artefacts and not os.path.isfile(path)
         ]
         if missing:
             raise RuntimeError(
@@ -118,8 +128,28 @@ def load_all_models():
         gwr_results = joblib.load(artefacts["gwr_coeffs"])
         print("[model_loader] [OK] gwr_results loaded")
 
-        shap_explainer = joblib.load(artefacts["shap_explainer"])
-        print("[model_loader] [OK] shap_explainer loaded")
+        # ── Load SHAP explainer with safe fallback (numba / Py 3.14) ─
+        if not os.path.isfile(artefacts["shap_explainer"]):
+            shap_explainer = None
+            shap_available = False
+            shap_status_reason = "shap_explainer.pkl not found"
+            print(f"[model_loader] [WARN] SHAP disabled: {shap_status_reason}")
+        else:
+            try:
+                shap_explainer = joblib.load(artefacts["shap_explainer"])
+                shap_available = True
+                shap_status_reason = "loaded"
+                print("[model_loader] [OK] shap_explainer loaded")
+            except (ImportError, ModuleNotFoundError, Exception) as exc:
+                shap_explainer = None
+                shap_available = False
+                shap_status_reason = f"{type(exc).__name__}: {exc}"
+                print(
+                    "[model_loader] [WARN] Failed to load shap_explainer "
+                    f"(likely missing numba or Python 3.14 incompatibility): {shap_status_reason}. "
+                    "Continuing without SHAP drivers (no values will be fabricated). "
+                    "Use Python 3.12/3.13 or install compatible `numba` + `shap` to enable SHAP."
+                )
 
         weights_matrix = joblib.load(artefacts["weights_matrix"])
         print("[model_loader] [OK] weights_matrix loaded")
@@ -190,6 +220,7 @@ def load_all_models():
 
         print(
             f"[model_loader] == All artefacts loaded successfully == "
+            f"SHAP={'enabled' if shap_available else 'disabled'} | "
             f"Cities: {list(city_data.keys())}"
         )
 

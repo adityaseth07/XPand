@@ -18,11 +18,27 @@ ENV/
 ehthumbs.db
 Thumbs.db
 
-# Data (ignore large derived files, keep essential artifacts)
+# Data (ignore large derived files & raw geospatial rasters/extracts)
 data/processed/combined_features.csv
 data/processed/combined_features.geojson
 data/processed/weights_matrix.pkl
 data/combined_features.geojson
+data/raw/srtm/
+data/raw/viirs/*
+!data/raw/viirs/_README_VIIRS.txt
+data/raw/osm/*.osm.pbf
+data/raw/worldpop/*.tif
+*.tif
+*.tif.gz
+*.hgt
+*.hgt.gz
+*.osm.pbf
+
+# One-off local patch scripts
+scripts/patch_*.py
+
+# Local personal study / interview guide PDF (keep local, do not push)
+X-Pand_IE_Study_and_Interview_Guide.pdf
 
 # Models (Keep small models, ignore large ones if any)
 # models/*.joblib
@@ -38,7 +54,6 @@ logs/
 # IDEs
 .vscode/
 .idea/
-*.tif
 
 # Frontend
 frontend/node_modules/
@@ -47,4 +62,3 @@ frontend/dist/
 # Environment
 .env
 .env.*
-

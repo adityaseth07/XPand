@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { useApp } from '@/hooks/useApp'
+import type { BusinessType } from '@/types/api'
 import { MapFocusProvider } from '@/hooks/useMapFocus'
 import { useIsMobile } from '@/hooks/useMediaQuery'
 import CityMap, { MapLegend } from '@/components/map/CityMap'
@@ -13,17 +15,27 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/Tabs'
 import ErrorBanner from '@/components/ui/ErrorBanner'
 import { X } from 'lucide-react'
 
+const ACTIVE_TYPES: BusinessType[] = ['restaurant', 'cloud_kitchen', 'warehouse']
+
 /**
- * Page-level data effects. Two of these used to live inside components
- * that Radix Tabs would unmount (TopLocations) or that were about to be
- * deleted (Sidebar) — both need to survive regardless of which tab or
- * panel is currently visible.
+ * Page-level data effects.
  */
 function useDashboardEffects() {
+  const [searchParams] = useSearchParams()
   const {
-    cities, selectedCity, predictions, predictionsLoading, predictionsError, loadCityData,
-    loadTopLocations,
+    cities, selectedCity, predictions, predictionsLoading, predictionsError,
+    loadCityData, loadTopLocations, setBusinessType,
   } = useApp()
+
+  // Sync URL query param (?type=restaurant) with AppContext on mount/change.
+  useEffect(() => {
+    const param = searchParams.get('type') as BusinessType | null
+    if (param && ACTIVE_TYPES.includes(param)) {
+      setBusinessType(param)
+    } else {
+      setBusinessType('restaurant')
+    }
+  }, [searchParams, setBusinessType])
 
   // Initial (and only) city load. Guarded by predictionsError so a failed
   // load shows a retry banner instead of retrying forever.
@@ -115,8 +127,13 @@ function DashboardContent() {
         </div>
 
         {predictionsError && (
-          <div className="px-3 pointer-events-auto max-w-[420px]">
-            <ErrorBanner message={predictionsError} onRetry={() => loadCityData(selectedCity)} className="panel" />
+          <div className="px-3 pointer-events-auto max-w-[440px]">
+            <ErrorBanner
+              message={predictionsError}
+              hint="Make sure the FastAPI backend is running on port 8000 and check terminal logs if an endpoint returned HTTP 500."
+              onRetry={() => loadCityData(selectedCity)}
+              className="panel"
+            />
           </div>
         )}
 

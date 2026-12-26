@@ -4,13 +4,31 @@ import { useMapFocus } from '@/hooks/useMapFocus'
 import { formatPercent, getProfitColorHex } from '@/lib/utils'
 import EmptyState from '@/components/ui/EmptyState'
 
-/** Hub list only — the run summary (score / time / eligible) lives in ResultsCard so it's shown once, not duplicated. */
+function formatLakhs(v: number): string {
+  const abs = Math.abs(v)
+  if (abs >= 100_000) return `₹${(abs / 100_000).toFixed(1)}L`
+  return `₹${Math.round(abs).toLocaleString('en-IN')}`
+}
+
+/** Hub / kitchen / warehouse list returned by the optimizer. */
 export default function OptimizerPanel() {
-  const { optimizeResult } = useApp()
+  const { optimizeResult, businessType } = useApp()
   const { focusCell } = useMapFocus()
 
+  const isWarehouse = businessType === 'warehouse'
+
   if (!optimizeResult || optimizeResult.hub_details.length === 0) {
-    return <EmptyState icon={Target} title="No hubs yet" hint="Run the optimizer to see suggested hub locations here." />
+    return (
+      <EmptyState
+        icon={Target}
+        title={isWarehouse ? 'No warehouses yet' : 'No hubs yet'}
+        hint={
+          isWarehouse
+            ? 'Run the network optimizer to solve min-cost facility location-allocation.'
+            : 'Run the optimizer to see suggested locations here.'
+        }
+      />
+    )
   }
 
   return (
@@ -33,13 +51,26 @@ export default function OptimizerPanel() {
               <div className="text-xs font-heading font-medium text-text-primary truncate">{hub.grid_id}</div>
               <div className="text-[10px] text-text-muted flex items-center gap-1">
                 <MapPin className="w-2.5 h-2.5 flex-shrink-0" aria-hidden="true" />
-                {hub.lat.toFixed(4)}, {hub.lon.toFixed(4)}
+                {isWarehouse && hub.assigned_clusters != null
+                  ? `${hub.assigned_clusters} zones · ${hub.utilization_pct?.toFixed(0) ?? 0}% cap`
+                  : `${hub.lat.toFixed(4)}, ${hub.lon.toFixed(4)}`}
               </div>
             </div>
           </div>
-          <span className="text-sm font-bold font-heading tabular-nums flex-shrink-0" style={{ color: getProfitColorHex(hub.p_profit) }}>
-            {formatPercent(hub.p_profit)}
-          </span>
+          {isWarehouse && hub.total_monthly_cost != null ? (
+            <div className="text-right flex-shrink-0">
+              <span className="text-xs font-bold font-heading tabular-nums text-accent block">
+                {formatLakhs(hub.total_monthly_cost)}/mo
+              </span>
+              {hub.cost_per_delivery != null && (
+                <span className="text-[9px] text-text-muted tabular-nums">₹{hub.cost_per_delivery}/del</span>
+              )}
+            </div>
+          ) : (
+            <span className="text-sm font-bold font-heading tabular-nums flex-shrink-0" style={{ color: getProfitColorHex(hub.p_profit) }}>
+              {formatPercent(hub.p_profit)}
+            </span>
+          )}
         </button>
       ))}
     </div>

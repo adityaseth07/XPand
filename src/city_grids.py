@@ -46,6 +46,7 @@ CITY_CONFIGS = {
         "competitor_lambda": 6,
         "income_range": (0.4, 1.0),
         "is_real_data": False,
+        "mask_water_with_srtm": True,
     },
     "bangalore": {
         "name": "Bangalore",
@@ -204,6 +205,77 @@ CITY_CONFIGS = {
 }
 
 
+def get_city_coverage_info(city_key, srtm_dir=None, viirs_dir=None):
+    """
+    Distinguish the three coverage tiers recommended by review:
+      1. Geographic coverage : city bbox can be gridded & mapped (all 16 cities)
+      2. Feature coverage    : real vs proxy vs synthetic inputs present on disk
+      3. Model validation    : False until evaluated on real outlet outcomes
+
+    Returns a dict suitable for GET /cities and provenance reporting.
+    """
+    import os
+
+    cfg = get_city_config(city_key)
+    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    srtm_root = srtm_dir or os.path.join(base_dir, "data", "raw", "srtm")
+    viirs_root = viirs_dir or os.path.join(base_dir, "data", "raw", "viirs")
+
+    is_real_data = bool(cfg.get("is_real_data", False))
+
+    # Detect SRTM coverage for city center tile
+    has_srtm = False
+    center = cfg["map_center"]
+    lat_i = math.floor(center["lat"])
+    lon_i = math.floor(center["lon"])
+    tile_name = f"{'N' if lat_i >= 0 else 'S'}{abs(lat_i):02d}{'E' if lon_i >= 0 else 'W'}{abs(lon_i):03d}.hgt"
+    if os.path.isfile(os.path.join(srtm_root, tile_name)):
+        has_srtm = True
+
+    # Detect VIIRS GeoTIFF (clipped or global, searching subfolders)
+    has_viirs = False
+    if os.path.isdir(viirs_root):
+        for root, _, files in os.walk(viirs_root):
+            for fname in files:
+                if fname.lower().endswith(".tif"):
+                    fpath = os.path.join(root, fname)
+                    if os.path.isfile(fpath) and os.path.getsize(fpath) > 1024 * 1024:
+                        has_viirs = True
+                        break
+            if has_viirs:
+                break
+
+    if is_real_data and has_srtm:
+        coverage_status = "full"
+        notes = "WorldPop + OSM mapped features + SRTM elevation (synthetic labels)"
+    elif is_real_data:
+        coverage_status = "partial"
+        notes = "WorldPop + OSM mapped features (synthetic labels)"
+    elif has_srtm:
+        coverage_status = "partial"
+        mask_parts = []
+        if cfg.get("mask_water_with_srtm"):
+            mask_parts.append("SRTM (>0m) water mask")
+        if has_viirs:
+            mask_parts.append("VIIRS 2024 urban-footprint mask")
+        mask_note = f" Boundary clipped via {' + '.join(mask_parts)}." if mask_parts else ""
+        notes = f"SRTM elevation ready; population & OSM features currently synthetic.{mask_note} Municipal ward boundary shapefile not yet loaded."
+    else:
+        coverage_status = "synthetic"
+        mask_note = " Boundary clipped via VIIRS 2024 urban-footprint mask." if has_viirs else ""
+        notes = f"Features currently generated synthetically for demo.{mask_note} Municipal ward boundary shapefile not yet loaded."
+
+    return {
+        "is_real_data": is_real_data,
+        "has_srtm": has_srtm,
+        "has_viirs": has_viirs,
+        "is_model_validated": False,  # Honest flag: no real outlet outcome labels yet
+        "coverage_status": coverage_status,
+        "data_notes": notes,
+        "supported_verticals": ["restaurant", "cloud_kitchen", "warehouse"],
+    }
+
+
 def get_city_list():
     """Return a list of (city_key, display_name) tuples."""
     return [(k, v["name"]) for k, v in CITY_CONFIGS.items()]
@@ -249,8 +321,123 @@ def build_city_grid(city_key, cell_size_meters=500):
     centroid_lons = []
     idx = 0
 
+    import os
+    from collections import deque
+
+    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    srtm_dir = os.path.join(base_dir, "data", "raw", "srtm")
+    use_srtm_mask = bool(cfg.get("mask_water_with_srtm", False)) and os.path.isdir(srtm_dir)
+    sample_srtm_fn = None
+    if use_srtm_mask:
+        try:
+            from src.verticals.restaurant.features import sample_srtm_elevation
+            sample_srtm_fn = sample_srtm_elevation
+        except Exception:
+            sample_srtm_fn = None
+
+    # Optional real VIIRS 2024 urban-footprint mask (removes dark rural/water margins)
+    viirs_path = os.path.join(base_dir, "data", "raw", "viirs", "viirs_india_2024.tif")
+    viirs_arr = None
+    viirs_transform = None
+    viirs_thresh = None
+    if os.path.isfile(viirs_path):
+        try:
+            import rasterio
+            from rasterio.windows import from_bounds
+            with rasterio.open(viirs_path) as src:
+                win = from_bounds(min_lon, min_lat, max_lon, max_lat, src.transform)
+                raw = src.read(1, window=win)
+                viirs_transform = src.window_transform(win)
+            clean = np.where(np.isfinite(raw) & (raw >= 0), raw, 0.0)
+            if clean.size > 0 and clean.max() > 2.0:
+                viirs_arr = clean
+                # Adaptive urban threshold: remove dark rural/ocean margins without gutting smaller cities
+                med = float(np.median(clean))
+                viirs_thresh = max(4.0, min(12.0, med * 0.25))
+        except Exception:
+            viirs_arr = None
+
+    kept_mask = np.ones((n_rows, n_cols), dtype=bool)
+    masked_water = 0
+    masked_viirs = 0
+
     for row in range(n_rows):
         for col in range(n_cols):
+            x_min = min_lon + col * cell_width_deg
+            x_max = min_lon + (col + 1) * cell_width_deg
+            y_min = min_lat + row * cell_height_deg
+            y_max = min_lat + (row + 1) * cell_height_deg
+            c_lat = (y_min + y_max) / 2.0
+            c_lon = (x_min + x_max) / 2.0
+
+            # 1) SRTM (>0m) water mask for coastal cities
+            if sample_srtm_fn is not None:
+                c_elev = sample_srtm_fn(c_lat, c_lon, srtm_dir)
+                if c_elev is not None and c_elev <= 0.0:
+                    dx = (x_max - x_min) * 0.25
+                    dy = (y_max - y_min) * 0.25
+                    land_hits = 0
+                    for plat, plon in (
+                        (c_lat + dy, c_lon + dx),
+                        (c_lat + dy, c_lon - dx),
+                        (c_lat - dy, c_lon + dx),
+                        (c_lat - dy, c_lon - dx),
+                    ):
+                        pe = sample_srtm_fn(plat, plon, srtm_dir)
+                        if pe is not None and pe > 0.0:
+                            land_hits += 1
+                    if land_hits < 2:
+                        kept_mask[row, col] = False
+                        masked_water += 1
+                        continue
+
+            # 2) VIIRS 2024 urban-footprint mask (skips dark rural/forest/water cells)
+            if viirs_arr is not None and viirs_transform is not None and viirs_thresh is not None:
+                inv = ~viirs_transform
+                px, py = inv * (c_lon, c_lat)
+                ri, ci = int(py), int(px)
+                if 0 <= ri < viirs_arr.shape[0] and 0 <= ci < viirs_arr.shape[1]:
+                    if float(viirs_arr[ri, ci]) < viirs_thresh:
+                        kept_mask[row, col] = False
+                        masked_viirs += 1
+                        continue
+
+    # 3) Prune stray disconnected tiny islands (< 10 cells, e.g. harbour specks)
+    pruned_stray = 0
+    if kept_mask.sum() > 50 and (~kept_mask).any():
+        visited = np.zeros((n_rows, n_cols), dtype=bool)
+        for r0 in range(n_rows):
+            for c0 in range(n_cols):
+                if not kept_mask[r0, c0] or visited[r0, c0]:
+                    continue
+                comp = []
+                q = deque([(r0, c0)])
+                visited[r0, c0] = True
+                while q:
+                    rr, cc = q.popleft()
+                    comp.append((rr, cc))
+                    for dr in (-1, 0, 1):
+                        for dc in (-1, 0, 1):
+                            if dr == 0 and dc == 0:
+                                continue
+                            nr, nc = rr + dr, cc + dc
+                            if 0 <= nr < n_rows and 0 <= nc < n_cols and kept_mask[nr, nc] and not visited[nr, nc]:
+                                visited[nr, nc] = True
+                                q.append((nr, nc))
+                if len(comp) < 10:
+                    for rr, cc in comp:
+                        kept_mask[rr, cc] = False
+                        pruned_stray += 1
+
+    # Safety: never return an empty grid if a threshold was overly aggressive
+    if not kept_mask.any():
+        kept_mask[:, :] = True
+        masked_water = masked_viirs = pruned_stray = 0
+
+    for row in range(n_rows):
+        for col in range(n_cols):
+            if not kept_mask[row, col]:
+                continue
             x_min = min_lon + col * cell_width_deg
             x_max = min_lon + (col + 1) * cell_width_deg
             y_min = min_lat + row * cell_height_deg
@@ -284,9 +471,17 @@ def build_city_grid(city_key, cell_size_meters=500):
         lambda geom: [list(c) for c in geom.exterior.coords]
     )
 
+    parts = []
+    if masked_water:
+        parts.append(f"{masked_water} water via SRTM")
+    if masked_viirs:
+        parts.append(f"{masked_viirs} non-urban via VIIRS")
+    if pruned_stray:
+        parts.append(f"{pruned_stray} stray island cells")
+    mask_msg = f", masked {', '.join(parts)}" if parts else ""
     print(
         f"[city_grids] Built grid for {cfg['name']}: "
-        f"{len(gdf)} cells ({n_rows} rows x {n_cols} cols)"
+        f"{len(gdf)} cells ({n_rows} rows x {n_cols} cols{mask_msg})"
     )
     return gdf
 

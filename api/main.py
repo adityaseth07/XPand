@@ -11,6 +11,8 @@ Multi-city dynamic endpoints:
   GET  /top       - top-N locations with SHAP drivers
 """
 
+import json
+import os
 import time
 from contextlib import asynccontextmanager
 
@@ -18,7 +20,7 @@ import numpy as np
 import pandas as pd
 import geopandas as gpd
 from shapely.geometry import Point
-from fastapi import FastAPI, Response, Query
+from fastapi import FastAPI, Response, Query, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from typing import Optional
@@ -35,11 +37,117 @@ from api.schemas import (
     HubDetail,
     CityInfo,
     CityListResponse,
+    VerticalInfo,
+    VerticalListResponse,
+    CustomCityRequest,
+    ReportRequest,
+    EconomicsRequest,
+    EconomicsResponse,
+    RestaurantEconomics,
+    CloudKitchenEconomics,
+    DeliveryCatchment,
+    DataProvenanceSummary,
+    GeoContext,
 )
 from src.lgbm_model import predict_with_ci
 from src.explainer import get_top_drivers
 from src.bip_optimizer import run_bip
-from src.city_grids import CITY_CONFIGS, get_city_config
+from src.city_grids import CITY_CONFIGS, get_city_config, get_city_coverage_info
+from src.verticals.registry import get_vertical, list_verticals, get_vertical_confidence
+from src.verticals.restaurant import (
+    calculate_restaurant_economics,
+    sample_srtm_elevation,
+    compute_flood_risk_from_elevation,
+    optimize_restaurants,
+)
+from src.verticals.cloud_kitchen import (
+    compute_cloud_kitchen_demand_index,
+    estimate_delivery_catchment,
+    calculate_cloud_kitchen_economics,
+    optimize_cloud_kitchens,
+    circle_overlap_fraction,
+)
+from src.verticals.warehouse import (
+    compute_warehouse_suitability_index,
+    calculate_warehouse_cost_model,
+    optimize_warehouse_network,
+)
+
+# Optional real geospatial enrichment paths (SRTM + VIIRS summary)
+_BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_SRTM_DIR = os.path.join(_BASE_DIR, "data", "raw", "srtm")
+_GEO_SUMMARY_PATH = os.path.join(
+    _BASE_DIR, "data", "processed", "geo_enrichment", "geo_enrichment_summary.json"
+)
+
+
+def _load_srtm_city_stats():
+    """Load precomputed city min/max elevation stats if available."""
+    try:
+        if os.path.isfile(_GEO_SUMMARY_PATH):
+            with open(_GEO_SUMMARY_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data.get("srtm_city_stats", {})
+    except Exception:
+        pass
+    return {}
+
+
+_SRTM_CITY_STATS = _load_srtm_city_stats()
+
+
+def _validate_active_vertical(business_type: str) -> str:
+    """Validate that business_type exists and is active."""
+    key = (business_type or "restaurant").lower().strip()
+    try:
+        cfg = get_vertical(key)
+    except KeyError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if cfg["status"] != "active":
+        raise HTTPException(
+            status_code=501,
+            detail=(
+                f"Business vertical '{cfg['display_name']}' is scheduled for "
+                f"{cfg['milestone']}. Currently active: restaurant, cloud_kitchen, warehouse."
+            ),
+        )
+    return key
+
+
+def _get_city_confidence(
+    city_key: str,
+    business_type: str = "restaurant",
+    include_breakdown: bool = False,
+) -> DataProvenanceSummary:
+    """Build transparent data confidence report for city + vertical."""
+    cov = get_city_coverage_info(city_key)
+    report = get_vertical_confidence(
+        vertical_key=business_type,
+        city_key=city_key,
+        is_real_data=cov["is_real_data"],
+        has_srtm=cov["has_srtm"],
+        has_viirs=cov["has_viirs"],
+        has_osrm=bool(os.environ.get("OSRM_URL")),
+        include_breakdown=include_breakdown,
+    )
+    return DataProvenanceSummary(**report.to_dict())
+
+
+def _build_geo_context(lat: float, lon: float, city_key: str) -> GeoContext:
+    """Sample real SRTM ground elevation & city-relative flood-exposure proxy."""
+    elev = sample_srtm_elevation(lat, lon, _SRTM_DIR)
+    if elev is None:
+        return GeoContext(elevation_m=None, flood_risk_score=None, elevation_source=None)
+
+    stats = _SRTM_CITY_STATS.get(city_key, {})
+    p5 = stats.get("elev_p05_m", stats.get("elev_min_m", elev - 10.0))
+    p95 = stats.get("elev_p95_m", stats.get("elev_max_m", elev + 10.0))
+    flood_proxy = compute_flood_risk_from_elevation(elev, p5, p95)
+    return GeoContext(
+        elevation_m=round(elev, 1),
+        flood_risk_score=flood_proxy,
+        elevation_source="SRTM 30m DEM (AWS Open Data)",
+    )
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -144,6 +252,24 @@ def _feature_names_for_city(city_key):
     """Return feature column names from the city's features DataFrame."""
     _, feats_df, _ = _get_city_data(city_key)
     return [c for c in feats_df.columns if c != "grid_id"]
+
+
+_PROB_CLIP_MIN = 0.005
+_PROB_CLIP_MAX = 0.995
+
+
+def _secondary_tiebreak_score(feat_dict: dict) -> float:
+    """
+    Deterministic secondary ordering score used ONLY to break ties when
+    isotonic calibration saturates multiple top cells at the same ceiling.
+    Does NOT alter or fabricate predicted probabilities.
+    """
+    pop = min(max(float(feat_dict.get("pop_density", 0.0)) / 30_000.0, 0.0), 1.0)
+    opp = min(max(float(feat_dict.get("opportunity_gap", 0.0)), 0.0), 1.0)
+    sat = min(max(float(feat_dict.get("market_saturation", 0.5)), 0.0), 1.0)
+    inc = min(max(float(feat_dict.get("income_index", 0.5)), 0.0), 1.0)
+    road = min(max(float(feat_dict.get("road_density", 0.5)), 0.0), 1.0)
+    return 0.30 * opp + 0.25 * pop + 0.20 * inc + 0.15 * road - 0.10 * sat
 
 
 def _recommendation_label(p):
@@ -254,13 +380,99 @@ def health_check():
     return {"status": "healthy"}
 
 
+@app.get("/verticals", response_model=VerticalListResponse)
+def get_verticals():
+    """Return all registered business verticals and their milestone status."""
+    items = [VerticalInfo(**v) for v in list_verticals()]
+    return VerticalListResponse(verticals=items)
+
+
+@app.post("/economics", response_model=EconomicsResponse)
+def compute_economics(request: EconomicsRequest):
+    """
+    Standalone user-configurable financial projection calculator.
+    Strictly separated from ML inference so users can adjust rent, bill value,
+    covers, costs, and setup investment instantaneously.
+    """
+    btype = _validate_active_vertical(request.business_type)
+    city_key = request.city.lower().strip()
+    if city_key not in CITY_CONFIGS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown city '{city_key}'. Available: {list(CITY_CONFIGS.keys())}",
+        )
+
+    feat_dict = {}
+    if request.grid_id and city_key in ml.city_data:
+        try:
+            feat_names = _feature_names_for_city(city_key)
+            x_row = _build_feature_row(request.grid_id, feat_names, city_key)
+            if x_row is not None:
+                feat_dict = {k: float(v) for k, v in zip(feat_names, x_row[0])}
+        except Exception:
+            feat_dict = {}
+
+    overrides = request.economic_params.model_dump(exclude_none=True) if request.economic_params else None
+    catchment_obj = None
+
+    if btype == "warehouse":
+        wtype = (overrides or {}).get("warehouse_type") or "last_mile"
+        econ_dict = calculate_warehouse_cost_model(
+            city_key=city_key,
+            features=feat_dict,
+            warehouse_type=wtype,
+            user_overrides=overrides,
+        )
+    elif btype == "cloud_kitchen":
+        cuisine_type = (overrides or {}).get("cuisine_type") or "north_indian"
+        max_rad = float((overrides or {}).get("max_delivery_radius_km") or 5.0)
+        demand_score = (
+            request.ml_probability
+            if request.ml_probability is not None
+            else compute_cloud_kitchen_demand_index(feat_dict, cuisine_type=cuisine_type, max_radius_km=max_rad)
+        )
+        econ_dict = calculate_cloud_kitchen_economics(
+            city_key=city_key,
+            features=feat_dict,
+            demand_score=demand_score,
+            user_overrides=overrides,
+        )
+        center = CITY_CONFIGS[city_key]["map_center"]
+        catchment_dict = estimate_delivery_catchment(
+            lat=center["lat"],
+            lon=center["lon"],
+            pop_density=float(feat_dict.get("pop_density", CITY_CONFIGS[city_key].get("pop_mean", 10000))),
+            road_density=float(feat_dict.get("road_density", 0.5)),
+            max_radius_km=max_rad,
+        )
+        catchment_obj = DeliveryCatchment(**catchment_dict)
+    else:
+        econ_dict = calculate_restaurant_economics(
+            city_key=city_key,
+            features=feat_dict,
+            ml_probability=request.ml_probability,
+            user_overrides=overrides,
+        )
+
+    confidence = _get_city_confidence(city_key, btype, include_breakdown=False)
+    return EconomicsResponse(
+        city=city_key,
+        business_type=btype,
+        grid_id=request.grid_id,
+        economics=econ_dict,
+        delivery_catchment=catchment_obj,
+        data_confidence=confidence,
+    )
+
+
 @app.get("/cities", response_model=CityListResponse)
 def list_cities():
-    """Return all available cities with metadata."""
+    """Return all available cities with metadata and honest data coverage status."""
     cities = []
     for city_key, cfg in CITY_CONFIGS.items():
         grid_gdf = ml.city_data.get(city_key, {}).get("grid_gdf")
         cell_count = len(grid_gdf) if grid_gdf is not None else 0
+        cov = get_city_coverage_info(city_key)
         cities.append(CityInfo(
             key=city_key,
             name=cfg["name"],
@@ -268,6 +480,13 @@ def list_cities():
             bbox=list(cfg["bbox"]),
             map_center=cfg["map_center"],
             zoom=cfg["zoom"],
+            is_real_data=cov["is_real_data"],
+            has_srtm=cov["has_srtm"],
+            has_viirs=cov["has_viirs"],
+            is_model_validated=cov["is_model_validated"],
+            coverage_status=cov["coverage_status"],
+            data_notes=cov["data_notes"],
+            supported_verticals=cov["supported_verticals"],
         ))
     return CityListResponse(cities=cities)
 
@@ -309,11 +528,17 @@ def get_grid(
 
 @app.post("/predict", response_model=PredictResponse)
 def predict(request: PredictRequest):
-    """Per-location prediction with SHAP top-3 drivers."""
+    """Per-location prediction with SHAP top-3 drivers, provenance, economics & SRTM context."""
+    btype = _validate_active_vertical(request.business_type)
     try:
         city_key = request.city.lower().strip()
         grid_gdf, feats_df, ts = _get_city_data(city_key)
         feat_names = _feature_names_for_city(city_key)
+        confidence = _get_city_confidence(city_key, btype, include_breakdown=True)
+        econ_overrides = (
+            request.economic_params.model_dump(exclude_none=True)
+            if request.economic_params else None
+        )
 
         # No longer need X_train/y_train since we use calibrated estimators for CI
         pass
@@ -326,7 +551,56 @@ def predict(request: PredictRequest):
 
             X_row = _build_feature_row(grid_id, feat_names, city_key)
 
-            if X_row is None:
+            econ_feat_dict = (
+                {k: float(v) for k, v in zip(feat_names, X_row[0])}
+                if X_row is not None else {}
+            )
+            catchment_obj = None
+
+            if btype == "warehouse":
+                wtype = (econ_overrides or {}).get("warehouse_type") or "last_mile"
+                cold = X_row is None
+                geo_ctx_pre = _build_geo_context(lat, lon, city_key)
+                flood_val = geo_ctx_pre.flood_risk_score if geo_ctx_pre.flood_risk_score is not None else 0.5
+                p_val = compute_warehouse_suitability_index(
+                    econ_feat_dict, warehouse_type=wtype, flood_risk_score=flood_val
+                )
+                ci_lo = max(0.05, p_val - 0.08)
+                ci_hi = min(0.95, p_val + 0.08)
+                shap_drivers = []
+                econ_dict = calculate_warehouse_cost_model(
+                    city_key=city_key,
+                    features=econ_feat_dict,
+                    warehouse_type=wtype,
+                    user_overrides=econ_overrides,
+                )
+                estimated_cost = econ_dict["total_monthly_cost"]
+            elif btype == "cloud_kitchen":
+                cuisine_type = (econ_overrides or {}).get("cuisine_type") or "north_indian"
+                max_rad = float((econ_overrides or {}).get("max_delivery_radius_km") or 5.0)
+                cold = X_row is None
+                p_val = compute_cloud_kitchen_demand_index(
+                    econ_feat_dict, cuisine_type=cuisine_type, max_radius_km=max_rad
+                )
+                ci_lo = max(0.05, p_val - 0.08)
+                ci_hi = min(0.95, p_val + 0.08)
+                shap_drivers = []
+                econ_dict = calculate_cloud_kitchen_economics(
+                    city_key=city_key,
+                    features=econ_feat_dict,
+                    demand_score=p_val,
+                    user_overrides=econ_overrides,
+                )
+                estimated_cost = econ_dict["estimated_setup_cost"]
+                catchment_dict = estimate_delivery_catchment(
+                    lat=lat,
+                    lon=lon,
+                    pop_density=float(econ_feat_dict.get("pop_density", CITY_CONFIGS[city_key].get("pop_mean", 10000))),
+                    road_density=float(econ_feat_dict.get("road_density", 0.5)),
+                    max_radius_km=max_rad,
+                )
+                catchment_obj = DeliveryCatchment(**catchment_dict)
+            elif X_row is None:
                 # Cold start — Thompson Sampling fallback
                 try:
                     p_val = ts.get_probability_estimate(grid_id)
@@ -336,10 +610,17 @@ def predict(request: PredictRequest):
                 cold = True
                 shap_drivers = []
                 estimated_cost = None
+                econ_dict = calculate_restaurant_economics(
+                    city_key=city_key,
+                    features={},
+                    ml_probability=p_val,
+                    user_overrides=econ_overrides,
+                )
             else:
                 cold = False
                 proba = ml.lgbm_model.predict_proba(X_row)[:, 1]
-                p_val = float(proba[0])
+                raw_p_val = float(proba[0])
+                p_val = float(np.clip(raw_p_val, _PROB_CLIP_MIN, _PROB_CLIP_MAX))
 
                 try:
                     cal_estimators = ml.lgbm_model.calibrated_classifiers_
@@ -360,25 +641,30 @@ def predict(request: PredictRequest):
                 ci_lo = max(0.005, min(raw_lo, p_val - min_half))
                 ci_hi = min(0.995, max(raw_hi, p_val + min_half))
 
-                # SHAP drivers
+                # SHAP drivers (skipped cleanly when numba/shap unavailable; never fabricated)
                 shap_drivers = []
-                try:
-                    drivers = get_top_drivers(
-                        ml.shap_explainer, X_row, feat_names, top_n=3
-                    )
-                    shap_drivers = [
-                        SHAPDriver(feature=d["feature"], impact=d["impact"])
-                        for d in drivers
-                    ]
-                except Exception as e:
-                    import traceback
-                    print(f"SHAP EXTRACTION FAILED: {e}")
-                    traceback.print_exc()
-                    shap_drivers = []
-                    
-                # Calculate estimated setup cost
-                feat_dict = dict(zip(feat_names, X_row[0]))
-                estimated_cost = _calculate_estimated_cost(feat_dict, city_key)
+                if ml.shap_explainer is not None:
+                    try:
+                        drivers = get_top_drivers(
+                            ml.shap_explainer, X_row, feat_names, top_n=3
+                        )
+                        shap_drivers = [
+                            SHAPDriver(feature=d["feature"], impact=d["impact"])
+                            for d in drivers
+                        ]
+                    except Exception as e:
+                        print(f"[predict] SHAP extraction failed: {e}")
+                        shap_drivers = []
+
+                estimated_cost = _calculate_estimated_cost(econ_feat_dict, city_key)
+                econ_dict = calculate_restaurant_economics(
+                    city_key=city_key,
+                    features=econ_feat_dict,
+                    ml_probability=p_val,
+                    user_overrides=econ_overrides,
+                )
+
+            geo_ctx = _build_geo_context(lat, lon, city_key)
 
             rec = _recommendation_label(p_val)
             results.append(
@@ -393,10 +679,20 @@ def predict(request: PredictRequest):
                     recommendation=rec,
                     shap_drivers=shap_drivers,
                     is_cold_start=cold,
+                    business_type=btype,
+                    economics=econ_dict,
+                    delivery_catchment=catchment_obj,
+                    data_confidence=confidence,
+                    geo_context=geo_ctx,
                 )
             )
 
-        return PredictResponse(predictions=results, city=city_key)
+        return PredictResponse(
+            predictions=results,
+            city=city_key,
+            business_type=btype,
+            data_confidence=confidence,
+        )
 
     except Exception as exc:
         import traceback
@@ -415,9 +711,11 @@ def batch_predict(request: PredictRequest, response: Response):
     High-throughput batch prediction — vectorised.
     Now multi-city aware: scores any city with the same LightGBM model.
     """
+    btype = _validate_active_vertical(request.business_type)
     try:
         t_start = time.perf_counter()
         city_key = request.city.lower().strip()
+        confidence = _get_city_confidence(city_key, btype, include_breakdown=False)
         grid_gdf, feats_df, ts = _get_city_data(city_key)
         feat_names = _feature_names_for_city(city_key)
         n_total = len(request.locations)
@@ -468,7 +766,42 @@ def batch_predict(request: PredictRequest, response: Response):
                 hist_grid_ids, feat_names, city_key
             )
 
-            if len(valid_gids) > 0:
+            if len(valid_gids) > 0 and btype == "warehouse":
+                wh_overrides = request.economic_params.model_dump(exclude_none=True) if request.economic_params else {}
+                wtype = wh_overrides.get("warehouse_type") or "last_mile"
+                wh_scores = []
+                for batch_idx in range(len(valid_gids)):
+                    fdict = {k: float(v) for k, v in zip(feat_names, X_batch[batch_idx])}
+                    wh_scores.append(compute_warehouse_suitability_index(fdict, warehouse_type=wtype))
+                raw_p = np.array(wh_scores, dtype=np.float64)
+                raw_lo = np.clip(raw_p - 0.08, 0.05, 0.95)
+                raw_hi = np.clip(raw_p + 0.08, 0.05, 0.95)
+                mean_p = np.clip(raw_p, 0.05, 0.95)
+                for batch_idx, hist_pos in enumerate(valid_positions):
+                    orig_idx = hist_indices[hist_pos]
+                    p_profits[orig_idx] = mean_p[batch_idx]
+                    ci_lowers[orig_idx] = raw_lo[batch_idx]
+                    ci_uppers[orig_idx] = raw_hi[batch_idx]
+                    estimated_costs[orig_idx] = 850_000.0 if wtype == "last_mile" else 1_600_000.0
+            elif len(valid_gids) > 0 and btype == "cloud_kitchen":
+                ck_overrides = request.economic_params.model_dump(exclude_none=True) if request.economic_params else {}
+                ck_cuisine = ck_overrides.get("cuisine_type") or "north_indian"
+                ck_radius = float(ck_overrides.get("max_delivery_radius_km") or 5.0)
+                ck_scores = []
+                for batch_idx in range(len(valid_gids)):
+                    fdict = {k: float(v) for k, v in zip(feat_names, X_batch[batch_idx])}
+                    ck_scores.append(compute_cloud_kitchen_demand_index(fdict, cuisine_type=ck_cuisine, max_radius_km=ck_radius))
+                raw_p = np.array(ck_scores, dtype=np.float64)
+                raw_lo = np.clip(raw_p - 0.08, 0.05, 0.95)
+                raw_hi = np.clip(raw_p + 0.08, 0.05, 0.95)
+                mean_p = np.clip(raw_p, 0.05, 0.95)
+                for batch_idx, hist_pos in enumerate(valid_positions):
+                    orig_idx = hist_indices[hist_pos]
+                    p_profits[orig_idx] = mean_p[batch_idx]
+                    ci_lowers[orig_idx] = raw_lo[batch_idx]
+                    ci_uppers[orig_idx] = raw_hi[batch_idx]
+                    estimated_costs[orig_idx] = 1_250_000.0 if city_key in {"delhi", "mumbai", "bangalore"} else 800_000.0
+            elif len(valid_gids) > 0:
                 raw_p = ml.lgbm_model.predict_proba(X_batch)[:, 1]
 
                 # ── Approximate CI from calibrated estimators ─────────
@@ -560,7 +893,12 @@ def batch_predict(request: PredictRequest, response: Response):
             f"({n_total / max(elapsed, 0.001):.0f} pred/s)"
         )
 
-        return PredictResponse(predictions=results, city=city_key)
+        return PredictResponse(
+            predictions=results,
+            city=city_key,
+            business_type=btype,
+            data_confidence=confidence,
+        )
 
     except Exception as exc:
         raise RuntimeError(f"[main.batch_predict] Failed: {exc}") from exc
@@ -579,6 +917,7 @@ def optimize(request: OptimizeRequest):
     This is the core fix: the optimizer now dynamically scores every
     grid cell using the ML model before running the BIP solver.
     """
+    btype = _validate_active_vertical(request.business_type)
     try:
         t_start = time.perf_counter()
         city_key = request.city.lower().strip()
@@ -599,7 +938,200 @@ def optimize(request: OptimizeRequest):
             if gid in set(ts._posteriors.keys()) else 0.5
         )
 
-        # Override with LightGBM predictions for cells with features
+        # Ensure centroid columns exist early
+        if "centroid_lat" not in gdf.columns:
+            gdf["centroid_lat"] = gdf.geometry.centroid.y
+        if "centroid_lon" not in gdf.columns:
+            gdf["centroid_lon"] = gdf.geometry.centroid.x
+
+        # Warehouse branch: Min-Cost Facility Location-Allocation Problem (FLP)
+        if btype == "warehouse":
+            from src.verticals.warehouse.features import get_warehouse_subtype
+            wtype = request.warehouse_type or "last_mile"
+            sub = get_warehouse_subtype(wtype)
+            max_hrs = float(request.max_delivery_hours or sub["default_max_hours"])
+            target_cov = float(request.target_coverage_pct if request.target_coverage_pct is not None else 0.85)
+            cap_day = float(request.capacity_per_warehouse) if request.capacity_per_warehouse is not None else float(sub["default_capacity_day"])
+            out_rate = float(request.outbound_rate_per_unit_km) if request.outbound_rate_per_unit_km is not None else float(sub["outbound_rate_per_unit_km"])
+
+            gid_to_row = {
+                str(gid): (float(lat_v), float(lon_v))
+                for gid, lat_v, lon_v in zip(gdf["grid_id"], gdf["centroid_lat"], gdf["centroid_lon"])
+            }
+            candidates = []
+            demand_points = []
+            scores = []
+            pop_sum = 0.0
+            raw_pop_list = []
+            for batch_idx, gid in enumerate(valid_gids):
+                fdict = {k: float(v) for k, v in zip(feat_names, X_batch[batch_idx])}
+                lat_c, lon_c = gid_to_row[str(gid)]
+                suit = compute_warehouse_suitability_index(fdict, warehouse_type=wtype)
+                cost_m = calculate_warehouse_cost_model(
+                    city_key=city_key,
+                    features=fdict,
+                    warehouse_type=wtype,
+                )
+                inb_per_unit = float(cost_m["assumptions_used"]["inbound_distance_km"]) * float(cost_m["assumptions_used"]["inbound_cost_per_unit_km"])
+                candidates.append({
+                    "grid_id": str(gid),
+                    "lat": lat_c,
+                    "lon": lon_c,
+                    "suitability": suit,
+                    "fixed_monthly_cost": cost_m["fixed_monthly_cost"],
+                    "facility_cost": cost_m["facility_cost"],
+                    "labour_cost": cost_m["labour_cost"],
+                    "inventory_holding_cost": cost_m["inventory_holding_cost"],
+                    "inbound_cost_per_unit": inb_per_unit,
+                    "is_within_facility_budget": cost_m["is_within_facility_budget"],
+                    "capacity_daily": cap_day,
+                })
+                pop_v = max(50.0, float(fdict.get("pop_density", 5_000.0)))
+                raw_pop_list.append((str(gid), lat_c, lon_c, pop_v))
+                pop_sum += pop_v
+                scores.append(suit)
+
+            # Scale total city daily demand to realistic fleet load matching user capacity * max_hubs * 0.72
+            target_total_daily = max(100.0, cap_day * max(1, request.max_hubs) * 0.72)
+            for gid, lat_c, lon_c, pop_v in raw_pop_list:
+                demand_points.append({
+                    "grid_id": gid,
+                    "lat": lat_c,
+                    "lon": lon_c,
+                    "daily_demand": (pop_v / max(pop_sum, 1.0)) * target_total_daily,
+                })
+
+            flp_res = optimize_warehouse_network(
+                candidates=candidates,
+                demand_points=demand_points,
+                warehouse_type=wtype,
+                max_warehouses=request.max_hubs,
+                capacity_per_warehouse=cap_day,
+                target_coverage_pct=target_cov,
+                max_delivery_hours=max_hrs,
+                outbound_rate_per_unit_km=out_rate,
+            )
+            elapsed = time.perf_counter() - t_start
+            print(
+                f"[optimize/warehouse] {city_key} ({wtype}): {len(flp_res['selected_hubs'])} hubs, "
+                f"cost=Rs {flp_res['total_monthly_cost']:,.0f}/mo, cov={flp_res['coverage_pct']*100:.1f}%, "
+                f"solver={flp_res['solver_used']}, time={elapsed:.2f}s"
+            )
+            run_id = f"{city_key}_warehouse_{wtype}_{int(time.time())}"
+            return OptimizeResponse(
+                run_id=run_id,
+                selected_hubs=flp_res["selected_hubs"],
+                hub_details=[HubDetail(**h) for h in flp_res["hub_details"]],
+                total_score=round(flp_res["coverage_pct"], 4),
+                separation_constraint_met=True,  # No forced separation by default for warehouses
+                city=city_key,
+                business_type=btype,
+                eligible_cells=len(candidates),
+                total_cells=len(gdf),
+                model_used=flp_res["solver_used"],
+                processing_time_seconds=round(elapsed, 3),
+                p_profit_range=[
+                    round(min(scores), 4) if scores else 0.0,
+                    round(max(scores), 4) if scores else 1.0,
+                ],
+                objective_label="Minimize Total Logistics Cost",
+                total_monthly_cost=flp_res["total_monthly_cost"],
+                avg_cost_per_delivery=flp_res["avg_cost_per_delivery"],
+                coverage_pct=flp_res["coverage_pct"],
+                coverage_constraint_met=flp_res["coverage_constraint_met"],
+                capacity_constraint_met=flp_res["capacity_constraint_met"],
+                target_coverage_pct=target_cov,
+                max_delivery_hours=max_hrs,
+                warehouse_type=wtype,
+                allocation_arcs=flp_res["allocation_arcs"],
+            )
+
+        # Cloud Kitchen branch: maximize monthly operating profit with overlap constraint
+        if btype == "cloud_kitchen":
+            ck_radius = float(request.delivery_radius_km or 4.5)
+            ck_overlap = float(request.max_overlap_pct if request.max_overlap_pct is not None else 0.35)
+            ck_min_profit = float(request.min_monthly_profit or 0.0)
+            ck_cuisine = request.cuisine_type or "north_indian"
+            ck_overrides = {"cuisine_type": ck_cuisine, "max_delivery_radius_km": ck_radius}
+
+            candidates = []
+            t_ck_score = time.perf_counter()
+            gid_to_row = {
+                str(gid): (float(lat_v), float(lon_v))
+                for gid, lat_v, lon_v in zip(gdf["grid_id"], gdf["centroid_lat"], gdf["centroid_lon"])
+            }
+            scores = []
+            for batch_idx, gid in enumerate(valid_gids):
+                fdict = {k: float(v) for k, v in zip(feat_names, X_batch[batch_idx])}
+                score = compute_cloud_kitchen_demand_index(fdict, cuisine_type=ck_cuisine, max_radius_km=ck_radius)
+                econ = calculate_cloud_kitchen_economics(
+                    city_key=city_key,
+                    features=fdict,
+                    demand_score=score,
+                    user_overrides=ck_overrides,
+                )
+                lat_c, lon_c = gid_to_row[str(gid)]
+                candidates.append({
+                    "grid_id": str(gid),
+                    "lat": lat_c,
+                    "lon": lon_c,
+                    "p_profit": score,
+                    "monthly_profit": econ["monthly_operating_profit"],
+                })
+                scores.append(score)
+
+            n_total = len(gdf)
+            n_eligible = sum(1 for c in candidates if c["monthly_profit"] >= ck_min_profit)
+            t_ck_solve = time.perf_counter()
+            selected_ids, total_monthly_profit, solver_used = optimize_cloud_kitchens(
+                candidates=candidates,
+                max_kitchens=request.max_hubs,
+                delivery_radius_km=ck_radius,
+                max_overlap_pct=ck_overlap,
+                min_monthly_profit=ck_min_profit,
+            )
+            print(
+                f"[optimize/cloud_kitchen] {city_key}: n={n_total}, eligible={n_eligible}, "
+                f"score={t_ck_solve - t_ck_score:.2f}s, solve={time.perf_counter() - t_ck_solve:.2f}s, "
+                f"solver={solver_used}, selected={len(selected_ids)}"
+            )
+            cand_map = {c["grid_id"]: c for c in candidates}
+            hub_details = []
+            for hid in selected_ids:
+                c = cand_map.get(hid)
+                if c:
+                    hub_details.append(HubDetail(
+                        grid_id=hid,
+                        lat=c["lat"],
+                        lon=c["lon"],
+                        p_profit=round(c["p_profit"], 6),
+                        recommendation=_recommendation_label(c["p_profit"]),
+                        monthly_operating_profit=round(c["monthly_profit"], 2),
+                        delivery_radius_km=ck_radius,
+                    ))
+
+            elapsed = time.perf_counter() - t_start
+            result = OptimizeResponse(
+                selected_hubs=selected_ids,
+                hub_details=hub_details,
+                total_score=round(sum(c["p_profit"] for c in cand_map.values() if c["grid_id"] in set(selected_ids)), 4),
+                separation_constraint_met=True,
+                city=city_key,
+                business_type=btype,
+                eligible_cells=n_eligible,
+                total_cells=n_total,
+                model_used=solver_used,
+                processing_time_seconds=round(elapsed, 3),
+                p_profit_range=[
+                    round(min(scores), 4) if scores else 0.0,
+                    round(max(scores), 4) if scores else 1.0,
+                ],
+                total_monthly_profit=total_monthly_profit,
+                objective_label="Maximize Monthly Operating Profit",
+            )
+            return result
+
+        # Override with LightGBM predictions for restaurant cells with features
         if len(valid_gids) > 0:
             probs = ml.lgbm_model.predict_proba(X_batch)[:, 1]
             probs = np.clip(probs, 0.005, 0.995)  # No exact 0% or 100%
@@ -624,13 +1156,14 @@ def optimize(request: OptimizeRequest):
         if "centroid_lon" not in gdf.columns:
             gdf["centroid_lon"] = gdf.geometry.centroid.x
 
-        # ── Run BIP ──────────────────────────────────────────────────
-        selected_ids, objective_value = run_bip(
+        # ── Run BIP (vertical-aware wrapper) ─────────────────────────
+        selected_ids, objective_value = optimize_restaurants(
             gdf=gdf,
             prob_col="p_profit",
             max_hubs=request.max_hubs,
             min_separation_km=request.min_separation_km,
             min_prob_threshold=request.min_prob_threshold,
+            max_monthly_rent=request.max_monthly_rent,
         )
 
         # ── Verify separation constraint ─────────────────────────────
@@ -678,6 +1211,7 @@ def optimize(request: OptimizeRequest):
             total_score=round(objective_value, 6),
             separation_constraint_met=separation_met,
             city=city_key,
+            business_type=btype,
             eligible_cells=n_eligible,
             total_cells=n_total,
             model_used="LightGBM + BIP Solver",
@@ -731,6 +1265,8 @@ def system_status():
         "status": "online",
         "timestamp": datetime.datetime.now().isoformat(),
         "model": "LightGBM (CalibratedClassifier) + GWR + BIP",
+        "shap_available": bool(getattr(ml, "shap_available", False)),
+        "shap_status": getattr(ml, "shap_status_reason", "unknown"),
         "cities_loaded": list(ml.city_data.keys()),
         "cities_detail": cities_info,
         "last_optimization": _last_optimization,
@@ -763,12 +1299,15 @@ def get_top_locations(
     min_prob: float = Query(default=0.0,
                    description="Minimum p_profit threshold"),
     city: str = Query(default="delhi",
-                   description="City key")
+                   description="City key"),
+    business_type: str = Query(default="restaurant",
+                   description="Business vertical key"),
 ):
     """
     Return the top-N most profitable grid cells.
     Computes predictions live via LightGBM (not pre-cached).
     """
+    btype = _validate_active_vertical(business_type)
     try:
         city_key = city.lower().strip()
         grid_gdf, feats_df, ts = _get_city_data(city_key)
@@ -783,27 +1322,68 @@ def get_top_locations(
         )
 
         gdf["p_profit"] = 0.5  # default for cold-start
-        if len(valid_gids) > 0:
-            probs = ml.lgbm_model.predict_proba(X_batch)[:, 1]
-            gid_to_prob = dict(zip(valid_gids, probs))
-            gdf["p_profit"] = gdf["grid_id"].astype(str).map(
-                lambda gid: float(gid_to_prob.get(gid, 0.5))
-            )
+        gdf["raw_p_profit"] = 0.5
+        gdf["_tiebreak"] = 0.0
+        if len(valid_gids) > 0 and btype == "warehouse":
+            wh_scores = []
+            wh_tie = []
+            for i in range(len(valid_gids)):
+                fdict = {k: float(v) for k, v in zip(feat_names, X_batch[i])}
+                wh_scores.append(compute_warehouse_suitability_index(fdict))
+                wh_tie.append(_secondary_tiebreak_score(fdict))
+            gid_to_prob = dict(zip(valid_gids, wh_scores))
+            gid_to_tie = dict(zip(valid_gids, wh_tie))
+            gids_str = gdf["grid_id"].astype(str)
+            gdf["raw_p_profit"] = gids_str.map(lambda gid: float(gid_to_prob.get(gid, 0.5)))
+            gdf["p_profit"] = gdf["raw_p_profit"]
+            gdf["_tiebreak"] = gids_str.map(lambda gid: float(gid_to_tie.get(gid, 0.0)))
+        elif len(valid_gids) > 0 and btype == "cloud_kitchen":
+            ck_scores = []
+            ck_tie = []
+            for i in range(len(valid_gids)):
+                fdict = {k: float(v) for k, v in zip(feat_names, X_batch[i])}
+                ck_scores.append(compute_cloud_kitchen_demand_index(fdict))
+                ck_tie.append(_secondary_tiebreak_score(fdict))
+            gid_to_prob = dict(zip(valid_gids, ck_scores))
+            gid_to_tie = dict(zip(valid_gids, ck_tie))
+            gids_str = gdf["grid_id"].astype(str)
+            gdf["raw_p_profit"] = gids_str.map(lambda gid: float(gid_to_prob.get(gid, 0.5)))
+            gdf["p_profit"] = gdf["raw_p_profit"]
+            gdf["_tiebreak"] = gids_str.map(lambda gid: float(gid_to_tie.get(gid, 0.0)))
+        elif len(valid_gids) > 0:
+            raw_probs = ml.lgbm_model.predict_proba(X_batch)[:, 1]
+            clipped_probs = np.clip(raw_probs, _PROB_CLIP_MIN, _PROB_CLIP_MAX)
+            gid_to_raw = dict(zip(valid_gids, raw_probs.astype(float)))
+            gid_to_clip = dict(zip(valid_gids, clipped_probs.astype(float)))
+            gid_to_tie = {
+                gid: _secondary_tiebreak_score({k: float(v) for k, v in zip(feat_names, X_batch[i])})
+                for i, gid in enumerate(valid_gids)
+            }
+            gids_str = gdf["grid_id"].astype(str)
+            gdf["raw_p_profit"] = gids_str.map(lambda gid: float(gid_to_raw.get(gid, 0.5)))
+            gdf["p_profit"] = gids_str.map(lambda gid: float(gid_to_clip.get(gid, 0.5)))
+            gdf["_tiebreak"] = gids_str.map(lambda gid: float(gid_to_tie.get(gid, 0.0)))
 
         # ── Filter by min probability ────────────────────────────────
         gdf = gdf[gdf["p_profit"] >= min_prob]
+        saturated_count = int((gdf["p_profit"] >= _PROB_CLIP_MAX - 1e-9).sum())
 
-        # ── Sort and take top n ──────────────────────────────────────
-        top = gdf.nlargest(n, "p_profit")
+        # ── Deterministic sort: clipped p_profit, raw p_profit, demand tie-break, grid_id
+        gdf = gdf.assign(_gid_str=gdf["grid_id"].astype(str))
+        top = gdf.sort_values(
+            by=["p_profit", "raw_p_profit", "_tiebreak", "_gid_str"],
+            ascending=[False, False, False, True],
+        ).head(n)
 
         results = []
         for rank, (_, row) in enumerate(top.iterrows(), 1):
             grid_id = str(row["grid_id"])
+            is_saturated = bool(float(row["p_profit"]) >= _PROB_CLIP_MAX - 1e-9 and saturated_count > 1)
 
-            # SHAP drivers
+            # SHAP drivers (skipped cleanly if explainer unavailable)
             drivers = []
             x_row = _build_feature_row(grid_id, feat_names, city_key)
-            if x_row is not None:
+            if x_row is not None and btype == "restaurant" and ml.shap_explainer is not None:
                 try:
                     drivers = get_top_drivers(
                         ml.shap_explainer, x_row, feat_names, top_n=3
@@ -817,14 +1397,25 @@ def get_top_locations(
                 "lat":            float(row["centroid_lat"]),
                 "lon":            float(row["centroid_lon"]),
                 "p_profit":       round(float(row["p_profit"]), 4),
+                "raw_p_profit":   round(float(row["raw_p_profit"]), 6),
+                "tiebreak_score": round(float(row["_tiebreak"]), 4),
+                "is_saturated_tie": is_saturated,
+                "rank_basis":     "tie_broken_by_demand_features" if is_saturated else "calibrated_probability",
                 "recommendation": _recommendation_label(float(row["p_profit"])),
                 "top_drivers":    drivers,
             })
 
         return {
             "city":            city_key,
+            "business_type":   btype,
             "top_locations":   results,
             "total_found":     len(results),
+            "saturated_ceiling_count": saturated_count,
+            "ranking_note": (
+                f"{saturated_count} cells reached the model's {(_PROB_CLIP_MAX*100):.1f}% upper calibration ceiling; "
+                "ties are ordered deterministically by secondary demand features (opportunity gap, population, income, road access)."
+                if saturated_count > 1 else None
+            ),
             "filters_applied": {
                 "n":        n,
                 "min_prob": min_prob,
@@ -975,3 +1566,201 @@ def search_location(
 
     results = _forward_geocode_cached(q.strip().lower(), limit)
     return {"results": results}
+
+
+# ──────────────────────────────────────────────────────────────────────
+# POST /cities/custom — Dynamic user bounding box grid
+# ──────────────────────────────────────────────────────────────────────
+
+@app.post("/cities/custom", response_model=CityInfo)
+def register_custom_city(request: CustomCityRequest):
+    """
+    Create a custom Indian city/area grid from user-supplied bounding box
+    coordinates. Applies VIIRS 2024 urban-footprint masking automatically
+    and registers honest synthetic/partial provenance metadata.
+    """
+    import re
+    import math
+    from src.city_grids import build_city_grid, generate_city_features
+    from src.thompson_sampling import ThompsonSampler
+
+    if request.min_lon >= request.max_lon or request.min_lat >= request.max_lat:
+        raise HTTPException(status_code=400, detail="min_lon/min_lat must be strictly less than max_lon/max_lat.")
+
+    lon_span = request.max_lon - request.min_lon
+    lat_span = request.max_lat - request.min_lat
+    if lon_span > 1.2 or lat_span > 1.2:
+        raise HTTPException(
+            status_code=400,
+            detail="Bounding box too large (max 1.2° × 1.2° per custom analysis area). Zoom in to a city or district.",
+        )
+
+    slug = re.sub(r"[^a-z0-9]+", "_", request.name.strip().lower()).strip("_")
+    if not slug:
+        raise HTTPException(status_code=400, detail="City name must contain letters or digits.")
+    city_key = f"custom_{slug}"
+
+    center_lat = (request.min_lat + request.max_lat) / 2.0
+    center_lon = (request.min_lon + request.max_lon) / 2.0
+    max_span = max(lon_span, lat_span)
+    zoom = 12.0 if max_span <= 0.18 else 11.0 if max_span <= 0.35 else 10.0
+
+    CITY_CONFIGS[city_key] = {
+        "name": request.name.strip(),
+        "bbox": (request.min_lon, request.min_lat, request.max_lon, request.max_lat),
+        "map_center": {"lat": round(center_lat, 5), "lon": round(center_lon, 5)},
+        "zoom": zoom,
+        "pop_mean": float(request.pop_mean),
+        "pop_std": float(request.pop_mean * 0.4),
+        "competitor_lambda": 3,
+        "income_range": (0.35, 0.85),
+        "is_real_data": False,
+        "is_custom": True,
+    }
+
+    try:
+        city_grid = build_city_grid(city_key, cell_size_meters=request.cell_size_meters)
+        # Match Delhi feature schema when loaded, else standard fallback
+        if "delhi" in ml.city_data:
+            feat_names = _feature_names_for_city("delhi")
+        else:
+            feat_names = [
+                "pop_density", "income_index", "competitor_count", "road_density",
+                "transit_stops", "warehouse_proximity_km", "lag_profitable", "lag_pop_density",
+            ]
+        city_feats = generate_city_features(city_grid, city_key, feat_names)
+        rng = np.random.RandomState(abs(hash(city_key)) % (2**31) + 999)
+        if "gwr_intercept" not in city_feats.columns and "gwr_intercept" in feat_names:
+            city_feats["gwr_intercept"] = rng.uniform(-0.1, 0.3, len(city_feats))
+        if "gwr_local_r2" not in city_feats.columns and "gwr_local_r2" in feat_names:
+            city_feats["gwr_local_r2"] = rng.uniform(0.3, 0.9, len(city_feats))
+        ml.city_data[city_key] = {
+            "grid_gdf": city_grid,
+            "features_df": city_feats,
+            "thompson_sampler": ThompsonSampler(city_grid["grid_id"].tolist()),
+        }
+    except Exception as exc:
+        CITY_CONFIGS.pop(city_key, None)
+        raise HTTPException(status_code=500, detail=f"Failed to build custom city grid: {exc}")
+
+    cov = get_city_coverage_info(city_key)
+    return CityInfo(
+        key=city_key,
+        name=CITY_CONFIGS[city_key]["name"],
+        cell_count=len(city_grid),
+        bbox=list(CITY_CONFIGS[city_key]["bbox"]),
+        map_center=CITY_CONFIGS[city_key]["map_center"],
+        zoom=zoom,
+        is_real_data=cov["is_real_data"],
+        has_srtm=cov["has_srtm"],
+        has_viirs=cov["has_viirs"],
+        is_model_validated=cov["is_model_validated"],
+        coverage_status=cov["coverage_status"],
+        data_notes=cov["data_notes"],
+        supported_verticals=cov["supported_verticals"],
+    )
+
+
+# ──────────────────────────────────────────────────────────────────────
+# POST /report — Exportable CSV or JSON report (single or comparison)
+# ──────────────────────────────────────────────────────────────────────
+
+@app.post("/report")
+def export_report(request: ReportRequest):
+    """
+    Generate an Excel-friendly CSV or structured JSON report for 1-10 cells,
+    always including provenance counts and honest synthetic-label disclosure.
+    """
+    from api.report import build_csv_report, build_json_report
+    from api.schemas import LocationInput, PredictRequest
+
+    btype = _validate_active_vertical(request.business_type)
+    city_key = request.city.lower().strip()
+    grid_gdf, _, _ = _get_city_data(city_key)
+    gid_lookup = {
+        str(gid): (float(lat_v), float(lon_v))
+        for gid, lat_v, lon_v in zip(grid_gdf["grid_id"], grid_gdf["centroid_lat"], grid_gdf["centroid_lon"])
+    }
+
+    locs = []
+    for gid in request.grid_ids:
+        coords = gid_lookup.get(str(gid))
+        if coords:
+            locs.append(LocationInput(lat=coords[0], lon=coords[1], grid_id=str(gid)))
+    if not locs:
+        raise HTTPException(status_code=404, detail="None of the requested grid_ids were found in this city.")
+
+    pred_resp = predict(PredictRequest(
+        locations=locs,
+        city=city_key,
+        business_type=btype,
+        economic_params=request.economic_params,
+    ))
+    alloc_map = {
+        str(h.grid_id): h.model_dump()
+        for h in (request.solver_allocations or [])
+    }
+
+    cells_dump = []
+    for p in pred_resp.predictions:
+        cell = p.model_dump()
+        gid = str(cell.get("grid_id", ""))
+        alloc = alloc_map.get(gid)
+        econ = dict(cell.get("economics") or {})
+
+        if alloc and btype == "warehouse" and alloc.get("total_monthly_cost") is not None:
+            # Override economics directly with active FLP solver allocation (single source of truth!)
+            econ["warehouse_type"] = alloc.get("warehouse_type") or econ.get("warehouse_type", "last_mile")
+            econ["daily_shipment_volume"] = alloc.get("assigned_demand_daily", econ.get("daily_shipment_volume"))
+            econ["facility_cost"] = alloc.get("facility_cost", econ.get("facility_cost"))
+            econ["inbound_transport_cost"] = alloc.get("inbound_transport_cost", econ.get("inbound_transport_cost"))
+            econ["outbound_transport_cost"] = alloc.get("outbound_transport_cost", econ.get("outbound_transport_cost"))
+            econ["labour_cost"] = alloc.get("labour_cost", econ.get("labour_cost"))
+            econ["inventory_holding_cost"] = alloc.get("inventory_holding_cost", econ.get("inventory_holding_cost"))
+            econ["total_monthly_cost"] = alloc.get("total_monthly_cost")
+            econ["cost_per_delivery"] = alloc.get("cost_per_delivery")
+            econ["capacity_utilization_pct"] = alloc.get("utilization_pct")
+            econ["avg_outbound_distance_km"] = alloc.get("avg_outbound_distance_km")
+            if alloc.get("cost_breakdown"):
+                econ["cost_breakdown"] = alloc["cost_breakdown"]
+            cell["economics"] = econ
+            cell["source_mode"] = "solver_allocation"
+            cell["assigned_zones"] = alloc.get("assigned_clusters", "")
+            cell["avg_distance_km"] = alloc.get("avg_outbound_distance_km", "")
+            cell["solver_engine"] = alloc.get("solver_used") or "FLP_HIGHS"
+            cell["run_id"] = request.run_id or ""
+        elif alloc and btype == "cloud_kitchen" and alloc.get("monthly_operating_profit") is not None:
+            econ["monthly_operating_profit"] = alloc.get("monthly_operating_profit")
+            cell["economics"] = econ
+            cell["source_mode"] = "solver_allocation"
+            cell["assigned_zones"] = ""
+            cell["avg_distance_km"] = alloc.get("delivery_radius_km", "")
+            cell["solver_engine"] = alloc.get("solver_used") or "SciPy HiGHS (Profit BIP)"
+            cell["run_id"] = request.run_id or ""
+        else:
+            cell["source_mode"] = "baseline_estimate"
+            cell["assigned_zones"] = ""
+            cell["avg_distance_km"] = econ.get("avg_outbound_distance_km", "") if btype == "warehouse" else ""
+            cell["solver_engine"] = ""
+            cell["run_id"] = ""
+
+        cells_dump.append(cell)
+
+    conf_dump = pred_resp.data_confidence.model_dump() if pred_resp.data_confidence else None
+
+    if request.format == "csv":
+        csv_text = build_csv_report(city_key, btype, cells_dump, conf_dump)
+        filename = f"xpand_{city_key}_{btype}_report.csv"
+        return Response(
+            content=csv_text,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    payload = build_json_report(city_key, btype, cells_dump, conf_dump, run_id=request.run_id)
+    filename = f"xpand_{city_key}_{btype}_report.json"
+    return Response(
+        content=json.dumps(payload, indent=2),
+        media_type="application/json",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )

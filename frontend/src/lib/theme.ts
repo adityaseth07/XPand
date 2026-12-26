@@ -41,8 +41,10 @@ export function profitColorHex(p: number): string {
   return TIER_COLOR[profitTier(p)]
 }
 
-export function profitFillOpacity(p: number): number {
-  return TIER_FILL_OPACITY[profitTier(p)]
+export function profitFillOpacity(p: number, dimMid = false): number {
+  const tier = profitTier(p)
+  if (dimMid && tier === 'mid') return 0.18
+  return TIER_FILL_OPACITY[tier]
 }
 
 function hexToRgb(hex: string): [number, number, number] {

@@ -1,3 +1,13 @@
+# Recommended runtime: Python 3.12 or 3.13 (pinned in .python-version to 3.12.9).
+# Python 3.14 caveats (Windows / local dev):
+#   - `numba` / `shap` wheels may be missing or incompatible; api/model_loader.py
+#     gracefully disables SHAP (never fabricating values) if loading fails.
+#   - `pulp` v4.x removed `PULP_CBC_CMD` and does not bundle CBC binaries; our
+#     Cloud Kitchen optimizer automatically uses SciPy's HiGHS MILP solver
+#     (`scipy.optimize.milp`) or a deterministic greedy fallback.
+# Optional geospatial raster clipping (VIIRS GeoTIFF):
+#   - rasterio>=1.3.0
+
 pandas>=2.0.0
 geopandas>=0.12.0
 numpy>=1.24.0
