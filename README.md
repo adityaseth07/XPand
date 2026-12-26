@@ -59,11 +59,56 @@ flowchart LR
 
 ### Core Mathematical Formulations
 
-- **Warehouse Min-Cost CFLP** (`src/verticals/warehouse/optimizer.py`):
-  $$\min_{y,x} \sum_i F_i y_i + \sum_i \sum_j \left(c^{\text{out}}_{ij} + c^{\text{in}}_{i}\right) D_j^{\text{mo}} x_{ij}$$
-  subject to unique assignment $\sum_i x_{ij} = 1\;\forall j$ (zero demand double-counting), strong linking $x_{ij} \le y_i$, capacity $\sum_j D_j^{\text{day}} x_{ij} \le K_i y_i$, facility budget $\sum_i y_i \le P$, and optional unique-demand SLA coverage. Uses all 5 cost components identically in both the objective and returned `HubDetail`.
-- **Cloud Kitchen Overlap BIP** (`src/verticals/cloud_kitchen/optimizer.py`): maximizes total monthly operating profit subject to `max_kitchens`, `min_monthly_profit`, and exact circle-circle overlap fraction $\le \tau$, solved via version-safe PuLP → **SciPy HiGHS** → labeled greedy fallback.
-- **Restaurant Conflict-Graph BIP** (`src/bip_optimizer.py`): maximizes total calibrated score subject to `max_hubs` and Haversine BallTree separation conflicts ($x_i + x_j \le 1$).
+#### 1. Warehouse Min-Cost CFLP (`src/verticals/warehouse/optimizer.py`)
+
+```math
+\min_{y,\,x}\quad \sum_i F_i y_i + \sum_i \sum_j \bigl(c_{ij}^{\text{out}} + c_i^{\text{in}}\bigr) D_j^{\text{mo}} x_{ij}
+```
+
+```math
+\text{s.t.}\quad
+\sum_i x_{ij} = 1 \;\;\forall j, \quad
+x_{ij} \le y_i \;\;\forall i,j, \quad
+\sum_j D_j^{\text{day}} x_{ij} \le K_i y_i \;\;\forall i, \quad
+\sum_i y_i \le P, \quad
+y_i,\, x_{ij} \in \{0,1\}
+```
+
+All **5 Total Logistics Cost components** are included identically in both the objective and the returned `HubDetail`:
+- **Fixed terms** rolled into $F_i$: facility cost (rent, utilities, maintenance, cold-storage refrigeration) + labour cost + inventory holding cost.
+- **Variable transport terms**: outbound last-mile cost ($c_{ij}^{\text{out}} D_j^{\text{mo}}$) + inbound linehaul cost ($c_i^{\text{in}} D_j^{\text{mo}}$).
+
+Optional unique-demand SLA constraint (each demand cluster $j$ counted at most once):
+
+```math
+\sum_i \sum_{j:\, t_{ij} \le T_{\max}} D_j^{\text{day}} x_{ij} \;\ge\; \gamma_{\text{SLA}} \sum_j D_j^{\text{day}}
+```
+
+where $K_i$ is daily hub capacity, $P$ maps to `max_warehouses`, $T_{\max}$ to `max_delivery_hours`, and $\gamma_{\text{SLA}}$ to `target_coverage_pct`.
+
+#### 2. Cloud Kitchen Overlap BIP (`src/verticals/cloud_kitchen/optimizer.py`)
+
+```math
+\max_{x}\quad \sum_{i \in E} \pi_i x_i
+\qquad \text{s.t.}\quad
+\sum_{i \in E} x_i \le B, \quad
+x_i + x_j \le 1 \;\;\forall (i,j) \in C_{\tau}, \quad
+x_i \in \{0,1\}
+```
+
+where $\pi_i$ is expected monthly operating profit, $E = \{i : \pi_i \ge \pi_{\min}\}$ (`min_monthly_profit`), $B$ maps to `max_kitchens`, and $C_{\tau}$ contains every pair whose exact equal-circle delivery-zone overlap fraction exceeds $\tau$ (`max_overlap_pct`). Solved via version-safe PuLP → **SciPy HiGHS** → labeled greedy fallback.
+
+#### 3. Restaurant Conflict-Graph BIP (`src/bip_optimizer.py`)
+
+```math
+\max_{x}\quad \sum_{i \in E} \hat{p}_i x_i
+\qquad \text{s.t.}\quad
+\sum_{i \in E} x_i \le B, \quad
+x_i + x_j \le 1 \;\;\forall (i,j) \in C_{d}, \quad
+x_i \in \{0,1\}
+```
+
+where $\hat{p}_i$ is the calibrated profitability score, $E = \{i : \hat{p}_i \ge p_{\min}\}$ (`min_prob_threshold`), $B$ maps to `max_hubs`, and $C_{d}$ contains pairs with Haversine distance $d_{\text{hav}}(i,j) < d_{\min}$ (`min_separation_km`), indexed with `BallTree`.
 
 ---
 
