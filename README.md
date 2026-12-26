@@ -75,16 +75,16 @@ y_i,\, x_{ij} \in \{0,1\}
 ```
 
 All **5 Total Logistics Cost components** are included identically in both the objective and the returned `HubDetail`:
-- **Fixed terms** rolled into $F_i$: facility cost (rent, utilities, maintenance, cold-storage refrigeration) + labour cost + inventory holding cost.
-- **Variable transport terms**: outbound last-mile cost ($c_{ij}^{\text{out}} D_j^{\text{mo}}$) + inbound linehaul cost ($c_i^{\text{in}} D_j^{\text{mo}}$).
+- **Fixed terms** rolled into $`F_{i}`$: facility cost (rent, utilities, maintenance, cold-storage refrigeration) + labour cost + inventory holding cost.
+- **Variable transport terms**: outbound last-mile cost ($`c_{ij}^{\text{out}} D_{j}^{\text{mo}}`$) + inbound linehaul cost ($`c_{i}^{\text{in}} D_{j}^{\text{mo}}`$).
 
-Optional unique-demand SLA constraint (each demand cluster $j$ counted at most once):
+Optional unique-demand SLA constraint (each demand cluster $`j`$ counted at most once):
 
 ```math
 \sum_i \sum_{j:\, t_{ij} \le T_{\max}} D_j^{\text{day}} x_{ij} \;\ge\; \gamma_{\text{SLA}} \sum_j D_j^{\text{day}}
 ```
 
-where $K_i$ is daily hub capacity, $P$ maps to `max_warehouses`, $T_{\max}$ to `max_delivery_hours`, and $\gamma_{\text{SLA}}$ to `target_coverage_pct`.
+where $`K_{i}`$ is daily hub capacity, $`P`$ maps to `max_warehouses`, $`T_{\max}`$ to `max_delivery_hours`, and $`\gamma_{\text{SLA}}`$ to `target_coverage_pct`.
 
 #### 2. Cloud Kitchen Overlap BIP (`src/verticals/cloud_kitchen/optimizer.py`)
 
@@ -96,7 +96,7 @@ x_i + x_j \le 1 \;\;\forall (i,j) \in C_{\tau}, \quad
 x_i \in \{0,1\}
 ```
 
-where $\pi_i$ is expected monthly operating profit, $E = \{i : \pi_i \ge \pi_{\min}\}$ (`min_monthly_profit`), $B$ maps to `max_kitchens`, and $C_{\tau}$ contains every pair whose exact equal-circle delivery-zone overlap fraction exceeds $\tau$ (`max_overlap_pct`). Solved via version-safe PuLP → **SciPy HiGHS** → labeled greedy fallback.
+where $`\pi_{i}`$ is expected monthly operating profit, $`E = \{i : \pi_{i} \ge \pi_{\min}\}`$ (`min_monthly_profit`), $`B`$ maps to `max_kitchens`, and $`C_{\tau}`$ contains every pair whose exact equal-circle delivery-zone overlap fraction exceeds $`\tau`$ (`max_overlap_pct`). Solved via version-safe PuLP → **SciPy HiGHS** → labeled greedy fallback.
 
 #### 3. Restaurant Conflict-Graph BIP (`src/bip_optimizer.py`)
 
@@ -108,7 +108,7 @@ x_i + x_j \le 1 \;\;\forall (i,j) \in C_{d}, \quad
 x_i \in \{0,1\}
 ```
 
-where $\hat{p}_i$ is the calibrated profitability score, $E = \{i : \hat{p}_i \ge p_{\min}\}$ (`min_prob_threshold`), $B$ maps to `max_hubs`, and $C_{d}$ contains pairs with Haversine distance $d_{\text{hav}}(i,j) < d_{\min}$ (`min_separation_km`), indexed with `BallTree`.
+where $`\hat{p}_{i}`$ is the calibrated profitability score, $`E = \{i : \hat{p}_{i} \ge p_{\min}\}`$ (`min_prob_threshold`), $`B`$ maps to `max_hubs`, and $`C_{d}`$ contains pairs with Haversine distance $`d_{\text{hav}}(i,j) < d_{\min}`$ (`min_separation_km`), indexed with `BallTree`.
 
 ---
 
